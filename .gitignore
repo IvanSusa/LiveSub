@@ -1,0 +1,39 @@
+# macOS / Finder
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+Package.resolved
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+xcuserdata/
+
+# Packaged binaries & release outputs (uploaded via GitHub Releases)
+dist/
+*.dmg
+*.dmg.sha256
+*.app/
+*.pkg
+*.zip
+
+# Python / Windows build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+*.spec
+*.egg-info/
+.pytest_cache/
+
+# Local secrets & runtime logs
+.env
+.env.*
+*.log
+VoiceSamples/
