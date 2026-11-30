@@ -100,6 +100,157 @@ public enum TranslationLanguage: String, Codable, Sendable, CaseIterable, Identi
         case .hi: return "hi-IN"
         }
     }
+
+    /// 2-letter ISO-639-1 code for Qwen LiveTranslate / OpenAI Realtime / Doubao AST.
+    public var isoShortCode: String {
+        switch self {
+        case .zhHans, .zhHant: return "zh"
+        case .en: return "en"
+        case .ja: return "ja"
+        case .ko: return "ko"
+        case .fr: return "fr"
+        case .de: return "de"
+        case .es: return "es"
+        case .ptBR: return "pt"
+        case .ru: return "ru"
+        case .it: return "it"
+        case .vi: return "vi"
+        case .th: return "th"
+        case .ar: return "ar"
+        case .hi: return "hi"
+        }
+    }
+}
+
+public enum TranslationProviderID: String, Codable, Sendable, CaseIterable, Identifiable {
+    case gemini = "gemini"
+    case qwen = "qwen"
+    case openai = "openai"
+    case doubao = "doubao"
+    case customRealtime = "custom_realtime"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .gemini: return "Google Gemini Live Translate"
+        case .qwen: return "阿里云百炼 · 通义千问 LiveTranslate"
+        case .openai: return "OpenAI Realtime (gpt-realtime-translate)"
+        case .doubao: return "火山引擎 · 豆包同声传译 2.0"
+        case .customRealtime: return "自定义 OpenAI-Realtime 兼容接口"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .gemini: return "Gemini"
+        case .qwen: return "千问 Qwen"
+        case .openai: return "OpenAI"
+        case .doubao: return "豆包 2.0"
+        case .customRealtime: return "自定义"
+        }
+    }
+
+    public var chinaDirectFriendly: Bool {
+        switch self {
+        case .qwen, .doubao, .customRealtime: return true
+        case .gemini, .openai: return false
+        }
+    }
+
+    public var supportsNativeVoiceClone: Bool {
+        switch self {
+        case .qwen, .doubao, .customRealtime: return true
+        case .gemini, .openai: return false
+        }
+    }
+
+    public var menuBadgeLabel: String {
+        var parts = [displayName]
+        if chinaDirectFriendly && self != .customRealtime {
+            parts.append("国内直连")
+        }
+        if supportsNativeVoiceClone && self != .customRealtime {
+            parts.append("自带实时克隆")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public var providerDescription: String {
+        switch self {
+        case .gemini:
+            return "70+ 语种超低延迟（~0.4s 原生语音），支持上下文压缩与断点续连，可搭配「Gemini 我的音色」复刻（需海外网络）。"
+        case .qwen:
+            return "国内北京节点直连（也支持新加坡），平均延迟 ~2.3s，原生自带免费实时声音复刻（once / always）与多说话人区分。"
+        case .openai:
+            return "OpenAI 原生语音同传（gpt-realtime-translate / gpt-realtime-2），支持自定义中转 WSS 地址。"
+        case .doubao:
+            return "火山引擎豆包同声传译 2.0（volc.service_type.10053），国内直连 + 跨语种同音色迁移，支持 s2s 语音+字幕或 s2t 纯字幕。"
+        case .customRealtime:
+            return "兼容 OpenAI Realtime 协议的任意模型或网关（如 ElevenLabs Realtime、Azure OpenAI、中转代理或未来新模型）。"
+        }
+    }
+}
+
+public struct ProviderCredentials: Sendable, Equatable {
+    public var geminiAPIKey: String
+    public var qwenAPIKey: String
+    public var openaiAPIKey: String
+    public var doubaoAppKey: String
+    public var doubaoAccessKey: String
+    public var customAPIKey: String
+
+    public init(
+        geminiAPIKey: String = "",
+        qwenAPIKey: String = "",
+        openaiAPIKey: String = "",
+        doubaoAppKey: String = "",
+        doubaoAccessKey: String = "",
+        customAPIKey: String = ""
+    ) {
+        self.geminiAPIKey = geminiAPIKey
+        self.qwenAPIKey = qwenAPIKey
+        self.openaiAPIKey = openaiAPIKey
+        self.doubaoAppKey = doubaoAppKey
+        self.doubaoAccessKey = doubaoAccessKey
+        self.customAPIKey = customAPIKey
+    }
+
+    public func hasCredentials(for provider: TranslationProviderID, config: LiveSubConfiguration) -> Bool {
+        switch provider {
+        case .gemini:
+            return !geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .qwen:
+            return !qwenAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .openai:
+            return !openaiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .doubao:
+            return !doubaoAppKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !doubaoAccessKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .customRealtime:
+            return !config.customWSURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !customAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    public func missingMessage(for provider: TranslationProviderID, config: LiveSubConfiguration) -> String? {
+        guard !hasCredentials(for: provider, config: config) else { return nil }
+        switch provider {
+        case .gemini:
+            return "尚未配置 Gemini API Key，请点击齿轮打开「设置 → 模型与 API」填入。"
+        case .qwen:
+            return "尚未配置阿里云百炼 DashScope API Key，请点击齿轮打开设置填入。"
+        case .openai:
+            return "尚未配置 OpenAI API Key，请点击齿轮打开设置填入。"
+        case .doubao:
+            return "尚未配置火山引擎 App Key 与 Access Key，请点击齿轮打开设置填入。"
+        case .customRealtime:
+            if config.customWSURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "尚未配置自定义 Realtime WSS 地址与 API Key，请点击齿轮打开设置填入。"
+            }
+            return "尚未配置自定义 Realtime API Key，请点击齿轮打开设置填入。"
+        }
+    }
 }
 
 public enum SubtitleDisplayMode: String, Codable, Sendable, CaseIterable, Identifiable {
@@ -239,8 +390,8 @@ public enum LocalTTSEngineMode: String, Codable, Sendable, CaseIterable, Identif
 
     public var displayName: String {
         switch self {
-        case .geminiNative: return "Gemini 原生实时语音（超低延迟 · 零额外费用）"
-        case .geminiMyVoice: return "我的音色（Gemini 声音复刻 · 按句合成）"
+        case .geminiNative: return "当前同传模型原生语音（超低延迟 · 零额外费用）"
+        case .geminiMyVoice: return "我的音色（Gemini 声音复刻 · 跨引擎可用）"
         case .macOSSystem: return "macOS 系统本地语音（~50ms 离线朗读）"
         case .localKokoro: return "本机 Kokoro-82M（Memo 插件 · 28种音色）"
         }
@@ -248,7 +399,7 @@ public enum LocalTTSEngineMode: String, Codable, Sendable, CaseIterable, Identif
 
     public var shortLabel: String {
         switch self {
-        case .geminiNative: return "Gemini原声"
+        case .geminiNative: return "原生语音"
         case .geminiMyVoice: return "我的音色"
         case .macOSSystem: return "系统TTS"
         case .localKokoro: return "Kokoro"
@@ -276,6 +427,30 @@ public enum LocalTTSDuplexMode: String, Codable, Sendable, CaseIterable, Identif
 }
 
 public struct LiveSubConfiguration: Codable, Sendable, Equatable {
+    // Active simultaneous translation engine & per-provider non-secret parameters
+    public var provider: TranslationProviderID
+    public var geminiModel: String
+
+    public var qwenModel: String
+    public var qwenRegion: String
+    public var qwenWorkspaceID: String
+    public var qwenCustomWSURL: String
+    public var qwenVoiceCloneMode: String
+    public var qwenVoice: String
+
+    public var openaiModel: String
+    public var openaiWSURL: String
+    public var openaiVoice: String
+
+    public var doubaoResourceID: String
+    public var doubaoWSURL: String
+    public var doubaoMode: String
+
+    public var customWSURL: String
+    public var customModel: String
+    public var customVoice: String
+    public var customExtraHeadersJSON: String
+
     public var remoteEnabled: Bool
     public var localEnabled: Bool
     public var remoteTargetLanguage: TranslationLanguage
@@ -309,6 +484,24 @@ public struct LiveSubConfiguration: Codable, Sendable, Equatable {
     public var hudAlwaysOnTop: Bool
 
     public init(
+        provider: TranslationProviderID = .gemini,
+        geminiModel: String = GeminiLiveProtocol.defaultModel,
+        qwenModel: String = "qwen3.8-livetranslate-flash-realtime",
+        qwenRegion: String = "cn-beijing",
+        qwenWorkspaceID: String = "",
+        qwenCustomWSURL: String = "",
+        qwenVoiceCloneMode: String = "once",
+        qwenVoice: String = "Cherry",
+        openaiModel: String = "gpt-realtime-translate",
+        openaiWSURL: String = "wss://api.openai.com/v1/realtime",
+        openaiVoice: String = "alloy",
+        doubaoResourceID: String = "volc.service_type.10053",
+        doubaoWSURL: String = "wss://openspeech.bytedance.com/api/v4/ast/v2/translate",
+        doubaoMode: String = "s2s",
+        customWSURL: String = "",
+        customModel: String = "",
+        customVoice: String = "",
+        customExtraHeadersJSON: String = "",
         remoteEnabled: Bool = true,
         localEnabled: Bool = true,
         remoteTargetLanguage: TranslationLanguage = .zhHans,
@@ -341,6 +534,24 @@ public struct LiveSubConfiguration: Codable, Sendable, Equatable {
         hudLocked: Bool = false,
         hudAlwaysOnTop: Bool = true
     ) {
+        self.provider = provider
+        self.geminiModel = geminiModel
+        self.qwenModel = qwenModel
+        self.qwenRegion = qwenRegion
+        self.qwenWorkspaceID = qwenWorkspaceID
+        self.qwenCustomWSURL = qwenCustomWSURL
+        self.qwenVoiceCloneMode = qwenVoiceCloneMode
+        self.qwenVoice = qwenVoice
+        self.openaiModel = openaiModel
+        self.openaiWSURL = openaiWSURL
+        self.openaiVoice = openaiVoice
+        self.doubaoResourceID = doubaoResourceID
+        self.doubaoWSURL = doubaoWSURL
+        self.doubaoMode = doubaoMode
+        self.customWSURL = customWSURL
+        self.customModel = customModel
+        self.customVoice = customVoice
+        self.customExtraHeadersJSON = customExtraHeadersJSON
         self.remoteEnabled = remoteEnabled
         self.localEnabled = localEnabled
         self.remoteTargetLanguage = remoteTargetLanguage
@@ -376,6 +587,11 @@ public struct LiveSubConfiguration: Codable, Sendable, Equatable {
 
     // Backwards-compatible decoding when upgrading from earlier saved UserDefaults
     private enum CodingKeys: String, CodingKey {
+        case provider, geminiModel
+        case qwenModel, qwenRegion, qwenWorkspaceID, qwenCustomWSURL, qwenVoiceCloneMode, qwenVoice
+        case openaiModel, openaiWSURL, openaiVoice
+        case doubaoResourceID, doubaoWSURL, doubaoMode
+        case customWSURL, customModel, customVoice, customExtraHeadersJSON
         case remoteEnabled, localEnabled, remoteTargetLanguage, localTargetLanguage
         case echoTargetLanguage, playTranslatedAudio, translatedAudioVolume
         case localTTSEnabled, localTTSEngine, localTTSOutputDeviceUID, localTTSVolume
@@ -388,6 +604,24 @@ public struct LiveSubConfiguration: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = LiveSubConfiguration()
+        self.provider = try c.decodeIfPresent(TranslationProviderID.self, forKey: .provider) ?? d.provider
+        self.geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? d.geminiModel
+        self.qwenModel = try c.decodeIfPresent(String.self, forKey: .qwenModel) ?? d.qwenModel
+        self.qwenRegion = try c.decodeIfPresent(String.self, forKey: .qwenRegion) ?? d.qwenRegion
+        self.qwenWorkspaceID = try c.decodeIfPresent(String.self, forKey: .qwenWorkspaceID) ?? d.qwenWorkspaceID
+        self.qwenCustomWSURL = try c.decodeIfPresent(String.self, forKey: .qwenCustomWSURL) ?? d.qwenCustomWSURL
+        self.qwenVoiceCloneMode = try c.decodeIfPresent(String.self, forKey: .qwenVoiceCloneMode) ?? d.qwenVoiceCloneMode
+        self.qwenVoice = try c.decodeIfPresent(String.self, forKey: .qwenVoice) ?? d.qwenVoice
+        self.openaiModel = try c.decodeIfPresent(String.self, forKey: .openaiModel) ?? d.openaiModel
+        self.openaiWSURL = try c.decodeIfPresent(String.self, forKey: .openaiWSURL) ?? d.openaiWSURL
+        self.openaiVoice = try c.decodeIfPresent(String.self, forKey: .openaiVoice) ?? d.openaiVoice
+        self.doubaoResourceID = try c.decodeIfPresent(String.self, forKey: .doubaoResourceID) ?? d.doubaoResourceID
+        self.doubaoWSURL = try c.decodeIfPresent(String.self, forKey: .doubaoWSURL) ?? d.doubaoWSURL
+        self.doubaoMode = try c.decodeIfPresent(String.self, forKey: .doubaoMode) ?? d.doubaoMode
+        self.customWSURL = try c.decodeIfPresent(String.self, forKey: .customWSURL) ?? d.customWSURL
+        self.customModel = try c.decodeIfPresent(String.self, forKey: .customModel) ?? d.customModel
+        self.customVoice = try c.decodeIfPresent(String.self, forKey: .customVoice) ?? d.customVoice
+        self.customExtraHeadersJSON = try c.decodeIfPresent(String.self, forKey: .customExtraHeadersJSON) ?? d.customExtraHeadersJSON
         self.remoteEnabled = try c.decodeIfPresent(Bool.self, forKey: .remoteEnabled) ?? d.remoteEnabled
         self.localEnabled = try c.decodeIfPresent(Bool.self, forKey: .localEnabled) ?? d.localEnabled
         self.remoteTargetLanguage = try c.decodeIfPresent(TranslationLanguage.self, forKey: .remoteTargetLanguage) ?? d.remoteTargetLanguage

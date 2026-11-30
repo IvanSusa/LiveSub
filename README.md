@@ -3,7 +3,7 @@
 适用于 **Zoom、Microsoft Teams、Google Meet、腾讯会议、飞书会议与浏览器视频会议** 的桌面实时双语同传悬浮条。**免装虚拟声卡**即可同时捕获对方会议音频与本机麦克风，支持双语悬浮字幕、实时外语语音播报（TTS）、个人音色复刻与一键会议纪要导出。
 
 - 📖 **完整图文说明书**：[LiveSub使用说明书.pdf](./LiveSub使用说明书.pdf)
-- 📦 **下载 macOS 安装包**：前往 [GitHub Releases](https://github.com/IvanSusa/LiveSub/releases/latest) 下载 `LiveSub-1.0.0-macOS-universal.dmg`（支持 Apple Silicon & Intel，macOS 15.0+）
+- 📦 **下载 macOS 安装包**：前往 [GitHub Releases](https://github.com/IvanSusa/LiveSub/releases/latest) 下载 `LiveSub-1.1.0-macOS-universal.dmg`（支持 Apple Silicon & Intel，macOS 15.0+）
 
 ---
 
@@ -13,8 +13,8 @@
 | :--- | :--- | :--- |
 | **系统要求** | macOS 15.0+（Apple Silicon & Intel Universal） | Windows 10 / 11（Python 3.10–3.12 或独立 EXE） |
 | **免虚拟声卡音频直采** | 原生 **CoreAudio Process Tap**（抓全系统或指定会议 App，自动排除 LiveSub 自身） | 原生 **WASAPI Loopback**（直接抓系统扬声器/耳机声音） |
-| **同传模型引擎** | Google Gemini Live Translate (`gemini-3.5-live-translate-preview`) + Gemini 3.8 Flash TTS | 5 大可插拔引擎：Gemini、阿里云百炼千问 Qwen3.8（国内直连+实时克隆）、OpenAI Realtime、火山引擎豆包 2.0（国内直连）、自定义兼容接口 |
-| **我方实时语音播报 (TTS)** | Gemini 原生流 / Gemini 我的音色复刻 / macOS 系统语音 / 本机 Kokoro | 当前模型原生流 / Gemini 我的音色 / Windows 离线 SAPI5 / 自定义 OpenAI 兼容 TTS |
+| **同传模型引擎** | **5 大原生可插拔引擎一键切换**：Gemini Live Translate、阿里云百炼千问 Qwen3.8（国内直连+实时克隆）、OpenAI Realtime、火山引擎豆包 2.0（国内直连）、自定义 Realtime 兼容接口（各平台密钥独立存于 Keychain） | **一致**（5 大可插拔引擎，密钥独立存于本地配置） |
+| **我方实时语音播报 (TTS)** | 当前同传模型原生语音（含千问实时克隆）/ Gemini 我的音色复刻 / macOS 系统语音 / 本机 Kokoro | 当前同传模型原生语音（含千问实时克隆）/ Gemini 我的音色 / Windows 离线 SAPI5 / 自定义 OpenAI 兼容 TTS |
 | **防回声与持续同传** | 外放「智能轮流 + 随时插话」/ 戴耳机「持续同传」（含 60s 缓冲与自动追赶倍速） | 一致 |
 | **会议记录与特色功能** | 本地声纹多人区分（对方 1/2/3 可改名）、检索筛选、导出 `.md` / `.txt` / `.srt` | 完整双语记录检索筛选、导出 `.md` / `.txt` / `.srt`、一键打包独立 `LiveSub.exe` |
 
@@ -24,14 +24,14 @@
 
 ### 方式一：直接安装 DMG（推荐）
 
-1. 在 [Releases](https://github.com/IvanSusa/LiveSub/releases/latest) 下载 `LiveSub-1.0.0-macOS-universal.dmg`。
+1. 在 [Releases](https://github.com/IvanSusa/LiveSub/releases/latest) 下载 `LiveSub-1.1.0-macOS-universal.dmg`。
 2. 双击挂载后，将 **`LiveSub.app`** 拖入 **`Applications（应用程序）`** 文件夹。
 3. **首次打开防拦截提示**：因当前安装包为自签名（未经过 Apple 付费开发者公证），首次启动若提示「无法验证开发者」或「已损坏，无法打开」，在终端执行以下命令即可放行：
    ```bash
    xattr -cr /Applications/LiveSub.app
    ```
    （也可在「系统设置 → 隐私与安全性」页面最底部点击「仍要打开」。）
-4. 打开 LiveSub 后，点击悬浮条右上角齿轮 **设置 → API 与翻译**，填入 **Gemini API Key**（安全保存于 macOS Keychain，也可通过环境变量 `GEMINI_API_KEY` 读取），并点击「测试连接」。
+4. 打开 LiveSub 后，点击悬浮条右上角齿轮 **设置 → 模型与 API**，任选同传引擎（国内直连推荐 **阿里云百炼千问 Qwen3.8** 或 **火山豆包 2.0**；海外网络可选 **Gemini** / **OpenAI** / **自定义 Realtime**），填入对应密钥并点击「测试当前模型连接」（所有密钥独立安全保存于 macOS Keychain，也可在悬浮条顶部下拉框随时一键切换引擎）。
 5. 首次点击「开始同传」时，依次授予 **麦克风** 与 **录屏与系统录音**（仅用于采集会议音频，不录屏）权限。
 
 ### 方式二：从源码构建与封包

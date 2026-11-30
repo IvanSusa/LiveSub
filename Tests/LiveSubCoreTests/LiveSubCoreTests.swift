@@ -609,4 +609,151 @@ struct LiveSubCoreTests {
         #expect(normalDur > 2.9 && normalDur < 3.1 && normalDur <= maxDur)
         #expect(runawayDur > 24.9 && runawayDur > maxDur)
     }
+
+    @Test("QwenLiveTranslateProtocol builds regional URLs, voice-clone session updates, and parses server events")
+    func testQwenLiveTranslateProtocol() throws {
+        var cfg = LiveSubConfiguration()
+        cfg.qwenRegion = "cn-beijing"
+        cfg.qwenModel = "qwen3.8-livetranslate-flash-realtime"
+        #expect(QwenLiveTranslateProtocol.webSocketURL(config: cfg)?.absoluteString
+            == "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-livetranslate-flash-realtime")
+
+        cfg.qwenRegion = "ap-southeast-1"
+        #expect(QwenLiveTranslateProtocol.webSocketURL(config: cfg)?.absoluteString
+            == "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-livetranslate-flash-realtime")
+
+        cfg.qwenWorkspaceID = "ws-abc123"
+        #expect(QwenLiveTranslateProtocol.webSocketURL(config: cfg)?.absoluteString
+            == "wss://ws-abc123.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-livetranslate-flash-realtime")
+
+        let updateJSON = try QwenLiveTranslateProtocol.makeSessionUpdateJSON(
+            targetLanguage: .en,
+            wantAudio: true,
+            voiceCloneMode: "once",
+            fallbackVoice: "Cherry",
+            glossaryPrompt: "Keep Kubernetes untranslated."
+        )
+        let root = try #require(JSONSerialization.jsonObject(with: Data(updateJSON.utf8)) as? [String: Any])
+        #expect(root["type"] as? String == "session.update")
+        let session = try #require(root["session"] as? [String: Any])
+        #expect(session["enable_voice_clone"] as? Bool == true)
+        #expect(session["voice"] as? String == "default")
+        #expect(session["instructions"] as? String == "Keep Kubernetes untranslated.")
+        let transOpts = try #require(session["translation_options"] as? [String: Any])
+        #expect(transOpts["target_language"] as? String == "en")
+
+        let textOnlyJSON = try QwenLiveTranslateProtocol.makeSessionUpdateJSON(
+            targetLanguage: .zhHans,
+            wantAudio: false,
+            voiceCloneMode: "never",
+            fallbackVoice: "Cherry"
+        )
+        let root2 = try #require(JSONSerialization.jsonObject(with: Data(textOnlyJSON.utf8)) as? [String: Any])
+        let session2 = try #require(root2["session"] as? [String: Any])
+        #expect(session2["enable_voice_clone"] as? Bool == false)
+        #expect(session2["voice"] as? String == "Cherry")
+
+        let outEvt = QwenLiveTranslateProtocol.parseServerEvent(
+            from: Data(#"{"type":"response.audio_transcript.delta","delta":"Hello world"}"#.utf8)
+        )
+        #expect(outEvt.count == 1)
+        if case .outputTranscript(let text, _) = outEvt[0] {
+            #expect(text == "Hello world")
+        } else {
+            Issue.record("Expected outputTranscript event")
+        }
+    }
+
+    @Test("OpenAIRealtimeProtocol builds translate vs general session updates, upsamples 16k->24k, and parses custom headers")
+    func testOpenAIRealtimeProtocol() throws {
+        let url = OpenAIRealtimeProtocol.webSocketURL(
+            baseURL: "wss://api.openai.com/v1/realtime",
+            model: "gpt-realtime-translate"
+        )
+        #expect(url?.absoluteString == "wss://api.openai.com/v1/realtime?model=gpt-realtime-translate")
+
+        let translateJSON = try OpenAIRealtimeProtocol.makeSessionUpdateJSON(
+            model: "gpt-realtime-translate",
+            targetLanguage: .zhHans,
+            wantAudio: true,
+            voice: "coral",
+            systemInstruction: "Keep API names."
+        )
+        let root = try #require(JSONSerialization.jsonObject(with: Data(translateJSON.utf8)) as? [String: Any])
+        let session = try #require(root["session"] as? [String: Any])
+        let audio = try #require(session["audio"] as? [String: Any])
+        let output = try #require(audio["output"] as? [String: Any])
+        #expect(output["language"] as? String == "zh")
+        #expect(output["voice"] as? String == "coral")
+
+        let generalJSON = try OpenAIRealtimeProtocol.makeSessionUpdateJSON(
+            model: "gpt-realtime-2",
+            targetLanguage: .en,
+            wantAudio: false,
+            voice: "alloy",
+            systemInstruction: ""
+        )
+        let root2 = try #require(JSONSerialization.jsonObject(with: Data(generalJSON.utf8)) as? [String: Any])
+        let session2 = try #require(root2["session"] as? [String: Any])
+        #expect(session2["modalities"] as? [String] == ["text"])
+
+        // 1600 Int16 samples @ 16 kHz (100 ms = 3200 bytes) -> 2400 Int16 samples @ 24 kHz (4800 bytes)
+        let pcm16k = Data(count: 3200)
+        let pcm24k = OpenAIRealtimeProtocol.upsample16kTo24kInt16(pcm16k)
+        #expect(pcm24k.count == 4800)
+
+        let headers = OpenAIRealtimeProtocol.parseExtraHeadersJSON(#"{"xi-api-key":"abc123","X-Test":"1"}"#)
+        #expect(headers["xi-api-key"] == "abc123")
+        #expect(headers["X-Test"] == "1")
+    }
+
+    @Test("DoubaoASTProtocol encodes protobuf requests and decodes framed & unframed server responses")
+    func testDoubaoASTProtocol() {
+        let startPB = DoubaoASTProtocol.buildStartSessionPayload(
+            sessionID: "sess-1",
+            targetLanguage: .en,
+            mode: "s2s"
+        )
+        let parsedStart = DoubaoASTProtocol.parseServerFrame(startPB)
+        #expect(parsedStart.eventID == DoubaoASTProtocol.evtStartSession)
+
+        // Construct a synthetic server translation subtitle response (field 2 = 654, field 5 = "Hello Doubao")
+        var proto = Data([0x10, 0x8E, 0x05]) // field 2 varint 654 (0x28E -> 0x8E 0x05)
+        let textBytes = Data("Hello Doubao".utf8)
+        proto.append(contentsOf: [0x2A, UInt8(textBytes.count)]) // field 5 bytes
+        proto.append(textBytes)
+
+        let unframed = DoubaoASTProtocol.parseServerFrame(proto)
+        #expect(unframed.eventID == DoubaoASTProtocol.evtTranslationSubtitleResponse)
+        #expect(unframed.text == "Hello Doubao")
+
+        let framed = DoubaoASTProtocol.packFrame(payload: proto)
+        let parsedFramed = DoubaoASTProtocol.parseServerFrame(framed)
+        #expect(parsedFramed.eventID == DoubaoASTProtocol.evtTranslationSubtitleResponse)
+        #expect(parsedFramed.text == "Hello Doubao")
+    }
+
+    @Test("LiveSubConfiguration backwards-compatibly decodes legacy v1.0 JSON and factory creates all 5 providers")
+    func testMultiProviderConfigAndFactory() throws {
+        let legacyJSON = #"{"remoteEnabled":true,"localEnabled":true,"remoteTargetLanguage":"zh-Hans","localTargetLanguage":"en"}"#
+        let decoded = try JSONDecoder().decode(LiveSubConfiguration.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.provider == .gemini)
+        #expect(decoded.qwenModel == "qwen3.8-livetranslate-flash-realtime")
+        #expect(decoded.qwenRegion == "cn-beijing")
+        #expect(decoded.doubaoResourceID == "volc.service_type.10053")
+
+        var creds = ProviderCredentials()
+        #expect(!creds.hasCredentials(for: .qwen, config: decoded))
+        creds.qwenAPIKey = "sk-test"
+        #expect(creds.hasCredentials(for: .qwen, config: decoded))
+        #expect(!creds.hasCredentials(for: .doubao, config: decoded))
+        creds.doubaoAppKey = "app"
+        creds.doubaoAccessKey = "acc"
+        #expect(creds.hasCredentials(for: .doubao, config: decoded))
+
+        for provider in TranslationProviderID.allCases {
+            let client = RealtimeTranslateProviderFactory.makeClient(provider: provider, track: .remote) { _ in }
+            client.disconnect()
+        }
+    }
 }

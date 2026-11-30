@@ -5,8 +5,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="LiveSub"
 DISPLAY_NAME="LiveSub 同传字幕"
 BUNDLE_ID="com.ivan.LiveSub"
-VERSION="${VERSION:-1.0.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-1}"
+VERSION="${VERSION:-1.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-2}"
 ARCH_MODE="${1:-universal}" # universal | arm64 | x86_64
 
 DIST_DIR="$ROOT_DIR/dist"
@@ -271,7 +271,7 @@ LiveSub macOS 版安装与首次打开说明
 3. 拉到页面最底部，在“安全性”一栏找到 LiveSub 提示，点击「仍要打开」并输入开机密码确认。
 
 【首次使用配置】
-1. 点击悬浮条右上角齿轮「设置」→「API 与翻译」，填入你的 Gemini API Key，点击「测试连接」验证。
+1. 点击悬浮条右上角齿轮「设置」→「模型与 API」，选择同传引擎（支持 Google Gemini、阿里云百炼千问 Qwen3.8 国内直连+实时克隆、OpenAI Realtime、火山豆包 2.0 国内直连、自定义 Realtime 兼容接口），填入对应密钥并点击「测试当前模型连接」验证；各平台密钥独立存于 macOS 钥匙串，也可在悬浮条顶部下拉菜单随时一键切换引擎。
 2. 首次点击「开始同传」时，允许「麦克风」与「录屏与系统录音」权限（仅用于采集会议音频，不录屏）。
 3. 详细功能（双向字幕、耳机持续同传、个人音色复刻、导出会议纪要等）请参阅本安装包内附带的《LiveSub使用说明书.pdf》。
 EOF

@@ -18,8 +18,68 @@ public final class MeetingTranslatorCoordinator {
 
     public var apiKey: String {
         didSet {
-            KeychainStore.saveAPIKey(apiKey)
+            KeychainStore.saveSecret(apiKey, for: .geminiAPIKey)
         }
+    }
+
+    public var qwenAPIKey: String {
+        didSet {
+            KeychainStore.saveSecret(qwenAPIKey, for: .qwenAPIKey)
+        }
+    }
+
+    public var openaiAPIKey: String {
+        didSet {
+            KeychainStore.saveSecret(openaiAPIKey, for: .openaiAPIKey)
+        }
+    }
+
+    public var doubaoAppKey: String {
+        didSet {
+            KeychainStore.saveSecret(doubaoAppKey, for: .doubaoAppKey)
+        }
+    }
+
+    public var doubaoAccessKey: String {
+        didSet {
+            KeychainStore.saveSecret(doubaoAccessKey, for: .doubaoAccessKey)
+        }
+    }
+
+    public var customAPIKey: String {
+        didSet {
+            KeychainStore.saveSecret(customAPIKey, for: .customAPIKey)
+        }
+    }
+
+    public var providerCredentials: ProviderCredentials {
+        ProviderCredentials(
+            geminiAPIKey: apiKey,
+            qwenAPIKey: qwenAPIKey,
+            openaiAPIKey: openaiAPIKey,
+            doubaoAppKey: doubaoAppKey,
+            doubaoAccessKey: doubaoAccessKey,
+            customAPIKey: customAPIKey
+        )
+    }
+
+    public func hasCredentials(for provider: TranslationProviderID) -> Bool {
+        providerCredentials.hasCredentials(for: provider, config: config)
+    }
+
+    public var hasActiveProviderCredentials: Bool {
+        hasCredentials(for: config.provider)
+    }
+
+    public var missingCredentialsMessage: String? {
+        providerCredentials.missingMessage(for: config.provider, config: config)
+    }
+
+    public func testActiveProviderConnection() async -> Result<String, Error> {
+        await RealtimeTranslateProviderFactory.testConnection(
+            config: config,
+            credentials: providerCredentials
+        )
     }
 
     public private(set) var isSessionRunning: Bool = false
@@ -80,13 +140,19 @@ public final class MeetingTranslatorCoordinator {
     private let localTTSEngine = LocalEnglishTTSEngine()
     private let remoteDiarizer = RemoteSpeakerDiarizer()
 
-    private var remoteClient: GeminiLiveTranslateClient?
-    private var localClient: GeminiLiveTranslateClient?
+    private var remoteClient: (any RealtimeTranslateClient)?
+    private var localClient: (any RealtimeTranslateClient)?
     private var timerTask: Task<Void, Never>?
 
     public init() {
         self.config = ConfigurationStore.load()
-        self.apiKey = KeychainStore.loadAPIKey()
+        let creds = KeychainStore.loadAllCredentials()
+        self.apiKey = creds.geminiAPIKey
+        self.qwenAPIKey = creds.qwenAPIKey
+        self.openaiAPIKey = creds.openaiAPIKey
+        self.doubaoAppKey = creds.doubaoAppKey
+        self.doubaoAccessKey = creds.doubaoAccessKey
+        self.customAPIKey = creds.customAPIKey
         self.runningApps = SystemAudioProcessCatalog.runningApps()
         self.inputDevices = LocalTTSCatalog.inputDevices()
         self.outputDevices = LocalTTSCatalog.outputDevices()
@@ -431,9 +497,8 @@ public final class MeetingTranslatorCoordinator {
     }
 
     public func startSession() {
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else {
-            lastBannerError = "请先在「设置」中填写 Gemini API Key。"
+        if let missing = missingCredentialsMessage {
+            lastBannerError = missing
             return
         }
         guard config.remoteEnabled || config.localEnabled else {
@@ -560,19 +625,26 @@ public final class MeetingTranslatorCoordinator {
     private func startRemoteTrack() {
         stopRemoteTrack()
 
-        let targetLang = config.remoteTargetLanguage.rawValue
-        let client = GeminiLiveTranslateClient(track: .remote) { [weak self] event in
+        let targetLang = config.remoteTargetLanguage
+        let client = RealtimeTranslateProviderFactory.makeClient(
+            provider: config.provider,
+            track: .remote
+        ) { [weak self] event in
             Task { @MainActor [weak self] in
-                self?.handleEvent(event, for: .remote, targetLanguageCode: targetLang)
+                self?.handleEvent(event, for: .remote, targetLanguageCode: targetLang.rawValue)
             }
         }
         remoteClient = client
 
-        client.connect(options: GeminiSessionOptions(
-            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
-            targetLanguageCode: targetLang,
+        client.connect(options: RealtimeSessionOptions(
+            track: .remote,
+            targetLanguage: targetLang,
             echoTargetLanguage: config.echoTargetLanguage,
-            systemInstruction: buildSystemInstruction(for: .remote)
+            systemInstruction: buildSystemInstruction(for: .remote),
+            glossaryPrompt: config.glossaryPrompt,
+            wantAudioOutput: config.playTranslatedAudio,
+            config: config,
+            credentials: providerCredentials
         ))
 
         systemCapture.updateGate(
@@ -667,19 +739,26 @@ public final class MeetingTranslatorCoordinator {
     private func startLocalTrack() async {
         stopLocalTrack()
 
-        let targetLang = config.localTargetLanguage.rawValue
-        let client = GeminiLiveTranslateClient(track: .local) { [weak self] event in
+        let targetLang = config.localTargetLanguage
+        let client = RealtimeTranslateProviderFactory.makeClient(
+            provider: config.provider,
+            track: .local
+        ) { [weak self] event in
             Task { @MainActor [weak self] in
-                self?.handleEvent(event, for: .local, targetLanguageCode: targetLang)
+                self?.handleEvent(event, for: .local, targetLanguageCode: targetLang.rawValue)
             }
         }
         localClient = client
 
-        client.connect(options: GeminiSessionOptions(
-            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
-            targetLanguageCode: targetLang,
+        client.connect(options: RealtimeSessionOptions(
+            track: .local,
+            targetLanguage: targetLang,
             echoTargetLanguage: config.echoTargetLanguage,
-            systemInstruction: buildSystemInstruction(for: .local)
+            systemInstruction: buildSystemInstruction(for: .local),
+            glossaryPrompt: config.glossaryPrompt,
+            wantAudioOutput: config.localTTSEnabled && config.localTTSEngine == .geminiNative,
+            config: config,
+            credentials: providerCredentials
         ))
 
         micCapture.updateGate(
@@ -985,9 +1064,38 @@ public final class MeetingTranslatorCoordinator {
 
         guard isSessionRunning else { return }
 
+        let providerChanged = oldValue.provider != newValue.provider ||
+            oldValue.geminiModel != newValue.geminiModel ||
+            oldValue.qwenModel != newValue.qwenModel ||
+            oldValue.qwenRegion != newValue.qwenRegion ||
+            oldValue.qwenWorkspaceID != newValue.qwenWorkspaceID ||
+            oldValue.qwenCustomWSURL != newValue.qwenCustomWSURL ||
+            oldValue.qwenVoiceCloneMode != newValue.qwenVoiceCloneMode ||
+            oldValue.qwenVoice != newValue.qwenVoice ||
+            oldValue.openaiModel != newValue.openaiModel ||
+            oldValue.openaiWSURL != newValue.openaiWSURL ||
+            oldValue.openaiVoice != newValue.openaiVoice ||
+            oldValue.doubaoResourceID != newValue.doubaoResourceID ||
+            oldValue.doubaoWSURL != newValue.doubaoWSURL ||
+            oldValue.doubaoMode != newValue.doubaoMode ||
+            oldValue.customWSURL != newValue.customWSURL ||
+            oldValue.customModel != newValue.customModel ||
+            oldValue.customVoice != newValue.customVoice ||
+            oldValue.customExtraHeadersJSON != newValue.customExtraHeadersJSON
+
+        let remoteAudioModalityChanged = (newValue.provider != .gemini) &&
+            (oldValue.playTranslatedAudio != newValue.playTranslatedAudio)
+
+        let oldWantLocalNativeAudio = oldValue.localTTSEnabled && oldValue.localTTSEngine == .geminiNative
+        let newWantLocalNativeAudio = newValue.localTTSEnabled && newValue.localTTSEngine == .geminiNative
+        let localAudioModalityChanged = (newValue.provider != .gemini) &&
+            (oldWantLocalNativeAudio != newWantLocalNativeAudio)
+
         if oldValue.remoteEnabled != newValue.remoteEnabled {
             if newValue.remoteEnabled { startRemoteTrack() } else { stopRemoteTrack() }
         } else if newValue.remoteEnabled && (
+            providerChanged ||
+            remoteAudioModalityChanged ||
             oldValue.remoteTargetLanguage != newValue.remoteTargetLanguage ||
             oldValue.captureTarget != newValue.captureTarget ||
             oldValue.echoTargetLanguage != newValue.echoTargetLanguage ||
@@ -1003,6 +1111,8 @@ public final class MeetingTranslatorCoordinator {
                 stopLocalTrack()
             }
         } else if newValue.localEnabled && (
+            providerChanged ||
+            localAudioModalityChanged ||
             oldValue.localTargetLanguage != newValue.localTargetLanguage ||
             oldValue.localInputDeviceUID != newValue.localInputDeviceUID ||
             oldValue.echoTargetLanguage != newValue.echoTargetLanguage ||

@@ -22,7 +22,7 @@ struct SettingsView: View {
         TabView {
             apiAndTranslationTab
                 .tabItem {
-                    Label("API 与翻译", systemImage: "globe")
+                    Label("模型与 API", systemImage: "globe")
                 }
 
             audioAndCaptureTab
@@ -40,60 +40,32 @@ struct SettingsView: View {
                     Label("字幕外观", systemImage: "textformat.size")
                 }
         }
-        .frame(minWidth: 580, minHeight: 500)
+        .frame(minWidth: 620, minHeight: 560)
         .onAppear {
             coordinator.refreshHardwareCatalogs()
         }
     }
 
-    // MARK: - Tab 1: API & Translation
+    // MARK: - Tab 1: Model Engine & API
 
     private var apiAndTranslationTab: some View {
         Form {
-            Section("Gemini Live API 密钥（本地 Keychain 安全存储）") {
-                HStack(spacing: 8) {
-                    if uiState.revealKey {
-                        TextField("AIzaSy...", text: $coordinator.apiKey)
-                            .textFieldStyle(.roundedBorder)
-                    } else {
-                        SecureField("填入你的 Gemini API Key (AIzaSy...)", text: $coordinator.apiKey)
-                            .textFieldStyle(.roundedBorder)
-                    }
-
-                    Button {
-                        uiState.revealKey.toggle()
-                    } label: {
-                        Image(systemName: uiState.revealKey ? "eye.slash" : "eye")
-                    }
-                    .help(uiState.revealKey ? "隐藏密钥" : "显示密钥")
-
-                    Button {
-                        runConnectionTest()
-                    } label: {
-                        if uiState.isTestingConnection {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Text("测试连接")
-                        }
-                    }
-                    .disabled(uiState.isTestingConnection || coordinator.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                if let status = uiState.testStatusMessage {
-                    HStack(spacing: 6) {
-                        Image(systemName: uiState.testSucceeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                            .foregroundStyle(uiState.testSucceeded ? .green : .red)
-                        Text(status)
-                            .font(.caption)
-                            .foregroundStyle(uiState.testSucceeded ? .green : .red)
+            Section("实时同传引擎（支持随时切换 · 各平台密钥独立存于 Keychain）") {
+                Picker("当前引擎", selection: $coordinator.config.provider) {
+                    ForEach(TranslationProviderID.allCases) { provider in
+                        Text(provider.menuBadgeLabel).tag(provider)
                     }
                 }
+                .onChange(of: coordinator.config.provider) { _, _ in
+                    uiState.testStatusMessage = nil
+                }
 
-                Text("使用模型：\(GeminiLiveProtocol.defaultModel)（自动识别 70+ 语种，流式超低延迟同传）。也可通过环境变量 GEMINI_API_KEY 自动读取。")
+                Text(coordinator.config.provider.providerDescription)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            providerCredentialSection
 
             Section("双向目标语言") {
                 Picker("对方说的语言 → 翻译为", selection: $coordinator.config.remoteTargetLanguage) {
@@ -126,6 +98,182 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private var providerCredentialSection: some View {
+        Section("\(coordinator.config.provider.displayName) 配置") {
+            switch coordinator.config.provider {
+            case .gemini:
+                secretFieldRow(
+                    title: "Gemini API Key",
+                    placeholder: "填入 Gemini API Key (AIzaSy...)",
+                    text: $coordinator.apiKey
+                )
+                TextField("模型名称", text: $coordinator.config.geminiModel, prompt: Text(GeminiLiveProtocol.defaultModel))
+                    .textFieldStyle(.roundedBorder)
+                Text("默认：\(GeminiLiveProtocol.defaultModel)，也支持环境变量 GEMINI_API_KEY 自动读取。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+            case .qwen:
+                secretFieldRow(
+                    title: "DashScope Key",
+                    placeholder: "填入阿里云百炼 DashScope API Key (sk-...)",
+                    text: $coordinator.qwenAPIKey
+                )
+                HStack(spacing: 8) {
+                    TextField("模型名称", text: $coordinator.config.qwenModel, prompt: Text(QwenLiveTranslateProtocol.defaultModel))
+                        .textFieldStyle(.roundedBorder)
+                    Menu("预设") {
+                        Button("qwen3.8-livetranslate-flash-realtime") {
+                            coordinator.config.qwenModel = "qwen3.8-livetranslate-flash-realtime"
+                        }
+                        Button("qwen3.5-livetranslate-flash-realtime") {
+                            coordinator.config.qwenModel = "qwen3.5-livetranslate-flash-realtime"
+                        }
+                        Button("qwen3-livetranslate-flash-realtime") {
+                            coordinator.config.qwenModel = "qwen3-livetranslate-flash-realtime"
+                        }
+                    }
+                    .fixedSize()
+                }
+                Picker("接入地域", selection: $coordinator.config.qwenRegion) {
+                    Text("中国大陆（北京直连）").tag("cn-beijing")
+                    Text("新加坡（国际节点）").tag("ap-southeast-1")
+                }
+                Picker("实时声音复刻", selection: $coordinator.config.qwenVoiceCloneMode) {
+                    Text("实时克隆本人声音（单人会议推荐：once）").tag("once")
+                    Text("每句动态克隆（多人会议推荐：always）").tag("always")
+                    Text("关闭克隆，使用官方固定音色（never）").tag("never")
+                }
+                TextField("备用音色名", text: $coordinator.config.qwenVoice, prompt: Text("Cherry"))
+                    .textFieldStyle(.roundedBorder)
+                TextField("Workspace ID（可选）", text: $coordinator.config.qwenWorkspaceID, prompt: Text("留空走通用域名"))
+                    .textFieldStyle(.roundedBorder)
+                TextField("自定义 WSS（可选）", text: $coordinator.config.qwenCustomWSURL, prompt: Text("留空自动按地域拼接"))
+                    .textFieldStyle(.roundedBorder)
+                Text("支持环境变量 DASHSCOPE_API_KEY 自动读取；开会语音播报在「中→英 TTS」选「当前同传模型原生语音」即可直接用千问实时克隆发声。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+            case .openai:
+                secretFieldRow(
+                    title: "OpenAI Key",
+                    placeholder: "填入 OpenAI API Key (sk-...)",
+                    text: $coordinator.openaiAPIKey
+                )
+                HStack(spacing: 8) {
+                    TextField("模型名称", text: $coordinator.config.openaiModel, prompt: Text(OpenAIRealtimeProtocol.defaultModel))
+                        .textFieldStyle(.roundedBorder)
+                    Menu("预设") {
+                        Button("gpt-realtime-translate") {
+                            coordinator.config.openaiModel = "gpt-realtime-translate"
+                        }
+                        Button("gpt-realtime-2") {
+                            coordinator.config.openaiModel = "gpt-realtime-2"
+                        }
+                        Button("gpt-4o-realtime-preview") {
+                            coordinator.config.openaiModel = "gpt-4o-realtime-preview"
+                        }
+                    }
+                    .fixedSize()
+                }
+                TextField("WebSocket 地址", text: $coordinator.config.openaiWSURL, prompt: Text(OpenAIRealtimeProtocol.defaultURL))
+                    .textFieldStyle(.roundedBorder)
+                TextField("内置音色", text: $coordinator.config.openaiVoice, prompt: Text("alloy / ash / coral / verse"))
+                    .textFieldStyle(.roundedBorder)
+                Text("支持官方或兼容中转 WSS 地址，也可通过环境变量 OPENAI_API_KEY 自动读取。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+            case .doubao:
+                TextField("App Key (App ID)", text: $coordinator.doubaoAppKey, prompt: Text("火山引擎控制台 App ID / App Key"))
+                    .textFieldStyle(.roundedBorder)
+                secretFieldRow(
+                    title: "Access Key",
+                    placeholder: "火山引擎 Access Token / Access Key",
+                    text: $coordinator.doubaoAccessKey
+                )
+                TextField("Resource ID", text: $coordinator.config.doubaoResourceID, prompt: Text(DoubaoASTProtocol.defaultResourceID))
+                    .textFieldStyle(.roundedBorder)
+                TextField("WebSocket 地址", text: $coordinator.config.doubaoWSURL, prompt: Text(DoubaoASTProtocol.defaultURL))
+                    .textFieldStyle(.roundedBorder)
+                Picker("工作模式", selection: $coordinator.config.doubaoMode) {
+                    Text("同声传译语音 + 双语字幕 (s2s)").tag("s2s")
+                    Text("仅双语字幕 (s2t)").tag("s2t")
+                }
+                Text("需在火山引擎控制台开通「同声传译 2.0」服务；支持环境变量 DOUBAO_APP_KEY / DOUBAO_ACCESS_KEY 自动读取。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+            case .customRealtime:
+                TextField("WSS 地址", text: $coordinator.config.customWSURL, prompt: Text("wss://your-provider.example.com/v1/realtime"))
+                    .textFieldStyle(.roundedBorder)
+                secretFieldRow(
+                    title: "API Key",
+                    placeholder: "Bearer API Key",
+                    text: $coordinator.customAPIKey
+                )
+                TextField("模型名称（可选）", text: $coordinator.config.customModel, prompt: Text("模型 ID"))
+                    .textFieldStyle(.roundedBorder)
+                TextField("音色 ID（可选）", text: $coordinator.config.customVoice, prompt: Text("alloy"))
+                    .textFieldStyle(.roundedBorder)
+                TextField("额外请求头 JSON（可选）", text: $coordinator.config.customExtraHeadersJSON, prompt: Text(#"{"xi-api-key":"你的Key"}"#))
+                    .textFieldStyle(.roundedBorder)
+                Text("兼容 OpenAI Realtime 协议的任意中转或第三方平台（如 ElevenLabs Realtime）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    runConnectionTest()
+                } label: {
+                    if uiState.isTestingConnection {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("测试连接中…")
+                        }
+                    } else {
+                        Label("测试当前模型连接", systemImage: "bolt.horizontal.circle")
+                    }
+                }
+                .disabled(uiState.isTestingConnection || !coordinator.hasActiveProviderCredentials)
+
+                if let status = uiState.testStatusMessage {
+                    HStack(spacing: 5) {
+                        Image(systemName: uiState.testSucceeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                            .foregroundStyle(uiState.testSucceeded ? .green : .red)
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(uiState.testSucceeded ? .green : .red)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func secretFieldRow(title: String, placeholder: String, text: Binding<String>) -> some View {
+        HStack(spacing: 8) {
+            if uiState.revealKey {
+                TextField(title, text: text, prompt: Text(placeholder))
+                    .textFieldStyle(.roundedBorder)
+            } else {
+                SecureField(title, text: text, prompt: Text(placeholder))
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            Button {
+                uiState.revealKey.toggle()
+            } label: {
+                Image(systemName: uiState.revealKey ? "eye.slash" : "eye")
+            }
+            .help(uiState.revealKey ? "隐藏密钥" : "显示密钥")
+        }
     }
 
     // MARK: - Tab 2: Audio Capture
@@ -658,13 +806,8 @@ struct SettingsView: View {
     private func runConnectionTest() {
         uiState.isTestingConnection = true
         uiState.testStatusMessage = nil
-        let key = coordinator.apiKey
-        let target = coordinator.config.remoteTargetLanguage.rawValue
         Task {
-            let result = await GeminiLiveTranslateClient.testConnection(
-                apiKey: key,
-                targetLanguageCode: target
-            )
+            let result = await coordinator.testActiveProviderConnection()
             await MainActor.run {
                 uiState.isTestingConnection = false
                 switch result {

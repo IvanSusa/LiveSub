@@ -136,6 +136,7 @@ public final class GeminiLiveTranslateClient: NSObject, URLSessionWebSocketDeleg
 
     public static func testConnection(
         apiKey: String,
+        model: String = GeminiLiveProtocol.defaultModel,
         targetLanguageCode: String = "zh-Hans"
     ) async -> Result<String, Error> {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -146,6 +147,9 @@ public final class GeminiLiveTranslateClient: NSObject, URLSessionWebSocketDeleg
                 userInfo: [NSLocalizedDescriptionKey: "请先填写 Gemini API Key。"]
             ))
         }
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? GeminiLiveProtocol.defaultModel
+            : model.trimmingCharacters(in: .whitespacesAndNewlines)
 
         final class ContinuationBox: @unchecked Sendable {
             private let lock = NSLock()
@@ -181,7 +185,7 @@ public final class GeminiLiveTranslateClient: NSObject, URLSessionWebSocketDeleg
             let client = GeminiLiveTranslateClient(track: .remote) { event in
                 switch event {
                 case .stateChanged(.live):
-                    box.finish(.success("连接成功！Gemini Live Translate (\(GeminiLiveProtocol.defaultModel)) 就绪。"))
+                    box.finish(.success("连接成功！Gemini Live Translate (\(resolvedModel)) 就绪。"))
                 case .stateChanged(.error(let msg)):
                     box.finish(.failure(NSError(
                         domain: "LiveSub",
@@ -196,6 +200,7 @@ public final class GeminiLiveTranslateClient: NSObject, URLSessionWebSocketDeleg
 
             client.connect(options: GeminiSessionOptions(
                 apiKey: trimmed,
+                model: resolvedModel,
                 targetLanguageCode: targetLanguageCode,
                 echoTargetLanguage: false,
                 systemInstruction: ""

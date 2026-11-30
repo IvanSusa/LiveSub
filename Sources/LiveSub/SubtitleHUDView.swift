@@ -172,8 +172,8 @@ struct SubtitleHUDView: View {
         if coordinator.isContinuousInterpretation && !coordinator.headphonesDetected {
             return "同传模式需要戴耳机：当前输出像是外放，播报声会被麦克风收进去。戴上耳机后可忽略此提示。"
         }
-        if coordinator.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "尚未配置 Gemini API Key，请点击齿轮打开设置填入。"
+        if let missing = coordinator.missingCredentialsMessage {
+            return missing
         }
         return nil
     }
@@ -182,7 +182,7 @@ struct SubtitleHUDView: View {
 
     private var topControlBar: some View {
         WrapFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-            // Group 1: Drag grip + Start/Stop
+            // Group 1: Drag grip + Start/Stop + Model Engine Switcher
             HStack(spacing: 6) {
                 ZStack {
                     WindowDragArea(isLocked: coordinator.config.hudLocked)
@@ -195,6 +195,7 @@ struct SubtitleHUDView: View {
                 .help(coordinator.config.hudLocked ? "位置已锁定，点击锁图标解锁拖动" : "按住拖动悬浮框（任意空白区域也可直接拖动）")
 
                 startStopButton
+                providerPickerPill
             }
 
             // Group 2: Dual tracks + language swap (each track includes quick input-source picker)
@@ -382,6 +383,53 @@ struct SubtitleHUDView: View {
         if !coordinator.isSessionRunning { return .white.opacity(0.7) }
         if coordinator.remoteState == .live || coordinator.localState == .live { return .green }
         return .yellow
+    }
+
+    private var providerPickerPill: some View {
+        Menu {
+            Text("实时同传引擎（各平台密钥独立保存）")
+            Divider()
+            ForEach(TranslationProviderID.allCases) { provider in
+                let isSelected = coordinator.config.provider == provider
+                let configured = coordinator.hasCredentials(for: provider)
+                Button {
+                    coordinator.config.provider = provider
+                } label: {
+                    let suffix = configured ? "" : "（未配密钥）"
+                    Text("\(isSelected ? "✓ " : "")\(provider.shortLabel)\(provider.chinaDirectFriendly && provider != .customRealtime ? " · 直连" : "")\(suffix)")
+                }
+            }
+            Divider()
+            Button {
+                onOpenSettings()
+            } label: {
+                Label("配置引擎密钥与参数…", systemImage: "gearshape")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(coordinator.hasActiveProviderCredentials ? Color.mint.opacity(0.9) : Color.orange.opacity(0.9))
+                    .frame(width: 6, height: 6)
+                Text(coordinator.config.provider.shortLabel)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.92))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.11))
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
+            )
+            .clipShape(Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("切换实时同传模型引擎（当前：\(coordinator.config.provider.displayName)）")
     }
 
     private func trackControlPill(
