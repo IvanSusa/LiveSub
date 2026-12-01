@@ -35,14 +35,14 @@
 ## Windows 安装与构建方式
 
 ### 方式一：直接安装单文件 `LiveSub-Setup.exe`（推荐给普通用户）
-- 在 GitHub Actions（`Build LiveSub Windows EXE Installer`）或 GitHub Releases 下载 **`LiveSub-Setup-1.2.0-x64.exe`**，双击按向导安装即可（自动创建桌面与开始菜单快捷方式，无需 Python 环境）。
-- 也可直接运行单文件便携版 **`LiveSub-Portable-1.2.0-x64.exe`**。
+- 在 [GitHub Releases (v1.2.1)](https://github.com/IvanSusa/LiveSub/releases/tag/v1.2.1) 或 GitHub Actions（`Build LiveSub Windows EXE Installer`）下载 **`LiveSub-Setup-1.2.1-x64.exe`**，双击按向导安装即可（自动创建桌面与开始菜单快捷方式，无需 Python 环境）。
+- 也可直接运行单文件便携版 **`LiveSub-Portable-1.2.1-x64.exe`**。
 
 ### 方式二：在 Windows 电脑一键打包 `.exe` 安装程序
 1. 安装 **Python 3.10–3.12**（勾选 `Add Python to PATH`）；如需生成带向导的 `Setup.exe`，建议同时安装免费 [Inno Setup 6](https://jrsoftware.org/isinfo.php)。
 2. 进入 `windows/` 目录，双击 **`build_exe.bat`**：
-   - 已安装 Inno Setup 6：自动输出 **`dist\LiveSub-Setup-1.2.0-x64.exe`**（标准单文件安装包）与 `dist\LiveSub\LiveSub.exe`
-   - 未安装 Inno Setup 6：自动输出 **`dist\LiveSub-Portable-1.2.0-x64.exe`**（单文件便携 EXE）
+   - 已安装 Inno Setup 6：自动输出 **`dist\LiveSub-Setup-1.2.1-x64.exe`**（标准单文件安装包）与 `dist\LiveSub\LiveSub.exe`
+   - 未安装 Inno Setup 6：自动输出 **`dist\LiveSub-Portable-1.2.1-x64.exe`**（单文件便携 EXE）
 
 ### 方式三：源码一键直接运行（开发/自用）
 双击运行 **`start_windows.bat`**（自动创建 `.venv`、安装依赖并无黑框启动悬浮窗）。
