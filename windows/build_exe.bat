@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 
-set "APP_VERSION=1.2.0"
+set "APP_VERSION=1.2.1"
 
 echo ============================================================
 echo   LiveSub for Windows v%APP_VERSION% - 一键打包 EXE 安装程序

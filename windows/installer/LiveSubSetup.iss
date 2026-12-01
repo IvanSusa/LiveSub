@@ -2,7 +2,7 @@
 ; Produces a single-file Windows installer: LiveSub-Setup-<version>-x64.exe
 
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.2.1"
 #endif
 
 #define AppName "LiveSub"

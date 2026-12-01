@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import Callable, Optional
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -221,6 +221,7 @@ class FloatingHUDWindow(QWidget):
         self._drag_start_geom = QRect()
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAutoFillBackground(False)
         self.setMouseTracking(True)
         self.setMinimumSize(420, 140)
         self.setMaximumSize(1920, 960)
@@ -237,6 +238,9 @@ class FloatingHUDWindow(QWidget):
             flags |= Qt.WindowType.WindowStaysOnTopHint
         was_visible = self.isVisible()
         self.setWindowFlags(flags)
+        # Re-assert top-level translucent attribute after setWindowFlags recreates native HWND on Windows
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAutoFillBackground(False)
         if show_after and was_visible:
             self.show()
             if self.coordinator.config.hud_always_on_top:
@@ -268,7 +272,6 @@ class FloatingHUDWindow(QWidget):
 
         self._card = QWidget(self)
         self._card.setObjectName("hudCard")
-        self._card.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._card.setMouseTracking(True)
         outer.addWidget(self._card)
 
@@ -279,7 +282,6 @@ class FloatingHUDWindow(QWidget):
         # --- Top control bar (fixed height so header strip background aligns cleanly) ---
         self._header_widget = QWidget(self._card)
         self._header_widget.setObjectName("hudHeader")
-        self._header_widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._header_widget.setFixedHeight(44)
         self._header_widget.setMouseTracking(True)
 
@@ -447,23 +449,23 @@ class FloatingHUDWindow(QWidget):
 
         # --- Scrollable, zero-min-height subtitle feed (never locks window height!) ---
         self.scroll_area = QScrollArea(self._card)
+        self.scroll_area.setObjectName("hudScrollArea")
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.scroll_area.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.scroll_area.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.scroll_area.viewport().setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.scroll_area.setMouseTracking(True)
 
         self._sub_container = QWidget()
-        self._sub_container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._sub_container.setObjectName("hudSubContainer")
         self._sub_layout = QVBoxLayout(self._sub_container)
         self._sub_layout.setContentsMargins(14, 10, 14, 12)
         self._sub_layout.setSpacing(8)
         self._sub_layout.addStretch(1)
 
         self.subtitle_label = QLabel("")
+        self.subtitle_label.setObjectName("hudSubtitleLabel")
         self.subtitle_label.setWordWrap(True)
         self.subtitle_label.setTextFormat(Qt.TextFormat.RichText)
         self.subtitle_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
@@ -472,7 +474,7 @@ class FloatingHUDWindow(QWidget):
 
         # Clear-screen restore bar (visible only when screen was cleared while history exists)
         self._restore_bar = QWidget()
-        self._restore_bar.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._restore_bar.setObjectName("hudRestoreBar")
         self._restore_bar.setVisible(False)
         rb_lay = QHBoxLayout(self._restore_bar)
         rb_lay.setContentsMargins(0, 4, 0, 0)
@@ -492,7 +494,34 @@ class FloatingHUDWindow(QWidget):
         self.scroll_area.setWidget(self._sub_container)
         card_layout.addWidget(self.scroll_area, stretch=1)
 
+        # CRITICAL WINDOWS QT6 FIX:
+        # QScrollArea.setWidget() forces `autoFillBackground(True)` on the child container,
+        # which paints an opaque white Windows Light-theme rectangle over our dark HUD backdrop!
+        # Clear autoFillBackground + set transparent palette on every inner container AFTER setWidget().
+        self._clear_child_backgrounds()
         self._apply_stylesheet_if_needed()
+
+    def _clear_child_backgrounds(self) -> None:
+        transparent = QColor(0, 0, 0, 0)
+        for widget in (
+            self._card,
+            self._header_widget,
+            self.scroll_area,
+            self.scroll_area.viewport(),
+            self._sub_container,
+            self.subtitle_label,
+            self._restore_bar,
+        ):
+            widget.setAutoFillBackground(False)
+            pal = widget.palette()
+            pal.setColor(QPalette.ColorRole.Window, transparent)
+            pal.setColor(QPalette.ColorRole.Base, transparent)
+            pal.setColor(QPalette.ColorRole.AlternateBase, transparent)
+            widget.setPalette(pal)
+        # Belt-and-suspenders direct QSS on viewport & container to override Windows 11 native style
+        self.scroll_area.viewport().setStyleSheet("background: transparent; background-color: transparent; border: none;")
+        self._sub_container.setStyleSheet("background: transparent; background-color: transparent; border: none;")
+        self.subtitle_label.setStyleSheet("background: transparent; background-color: transparent; border: none;")
 
     def _apply_stylesheet_if_needed(self) -> None:
         opacity = round(float(self.coordinator.config.hud_opacity), 2)
@@ -501,6 +530,18 @@ class FloatingHUDWindow(QWidget):
         self._last_opacity_applied = opacity
         self.setStyleSheet(
             """
+            QWidget#hudCard,
+            QWidget#hudHeader,
+            QScrollArea#hudScrollArea,
+            QScrollArea#hudScrollArea > QWidget,
+            QScrollArea#hudScrollArea > QWidget > QWidget,
+            QWidget#hudSubContainer,
+            QWidget#hudRestoreBar,
+            QLabel#hudSubtitleLabel {
+                background: transparent;
+                background-color: transparent;
+                border: none;
+            }
             QPushButton {
                 background-color: rgba(255, 255, 255, 22);
                 color: #EEF2F6;
