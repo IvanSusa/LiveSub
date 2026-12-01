@@ -8,8 +8,6 @@ on:
     paths:
       - "windows/**"
       - ".github/workflows/build-windows.yml"
-  tags:
-    - "v*"
   workflow_dispatch:
     inputs:
       version:
