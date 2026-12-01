@@ -108,8 +108,8 @@ class FloatingHUDRenderingTest(unittest.TestCase):
                 self.assertLess(c.green(), 55)
                 self.assertLess(c.blue(), 70)
 
-            # 3. Header bar backdrop pixel MUST also be dark
-            hc = img.pixelColor(w // 2, 12)
+            # 3. Header bar backdrop pixel (sample empty right area of top bar) MUST also be dark
+            hc = img.pixelColor(w - 12, 12)
             self.assertGreaterEqual(hc.alpha(), 140)
             self.assertLess(hc.red(), 55)
 
