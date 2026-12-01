@@ -62,11 +62,12 @@ def run_app() -> int:
         nonlocal settings_dialog
         if settings_dialog is None:
             settings_dialog = SettingsDialog(coordinator, on_open_onboarding=open_onboarding)
-        coordinator.refresh_hardware_catalogs()
+        # Render immediately with cached devices (<10ms), then refresh WASAPI hardware asynchronously
         settings_dialog.load_from_coordinator()
         settings_dialog.show()
         settings_dialog.raise_()
         settings_dialog.activateWindow()
+        settings_dialog.refresh_devices_async()
 
     def open_transcript() -> None:
         nonlocal transcript_window

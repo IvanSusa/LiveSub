@@ -1,20 +1,23 @@
-"""Real PySide6 GUI pixel-level rendering tests for FloatingHUDWindow.
+"""Real PySide6 GUI pixel-level rendering & responsiveness tests for FloatingHUDWindow and SettingsDialog.
 
 Verifies on Windows CI (`windows-latest`) that:
 1. The translation subtitle box renders a dark translucent backdrop (NOT white/blank!).
 2. White subtitle text renders visibly with high contrast over the dark backdrop.
 3. Top control bar buttons remain 100% fixed in position/width when speaking dots toggle.
-4. Rounded corners keep outer transparent pixels clean.
+4. Opening SettingsDialog is fast and never spawns any subprocess/terminal window.
 """
 
 from __future__ import annotations
 
 import os
+import subprocess
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QPoint
     from PySide6.QtWidgets import QApplication
     HAS_PYSIDE6 = True
 except ImportError:
@@ -35,6 +38,7 @@ class FloatingHUDRenderingTest(unittest.TestCase):
         coord = MeetingTranslatorCoordinator()
         try:
             coord.config.hud_opacity = 0.86
+            coord.config.gemini_api_key = "test-key-for-render"
             hud = FloatingHUDWindow(
                 coordinator=coord,
                 on_open_settings=lambda: None,
@@ -68,7 +72,7 @@ class FloatingHUDRenderingTest(unittest.TestCase):
             pixmap = hud.grab()
             img = pixmap.toImage()
 
-            # Optional screenshot dump for CI inspection
+            # Optional screenshot dump for CI visual inspection
             dump_path = os.environ.get("LIVESUB_TEST_HUD_PNG")
             if dump_path:
                 Path(dump_path).parent.mkdir(parents=True, exist_ok=True)
@@ -78,12 +82,16 @@ class FloatingHUDRenderingTest(unittest.TestCase):
             self.assertGreaterEqual(w, 420)
             self.assertGreaterEqual(h, 140)
 
+            # Map QScrollArea bounds into top-level HUD coordinates
+            sc_top_left = hud.scroll_area.mapTo(hud, QPoint(0, 0))
+            sc_y0 = sc_top_left.y()
+            sc_y1 = sc_y0 + hud.scroll_area.height()
+
             # 2. Subtitle area background pixels MUST be dark translucent (NOT white, NOT invisible!)
-            # Sample corners of the subtitle area away from text
             sub_bg_points = [
-                (w - 24, 72),
-                (w - 24, h - 24),
-                (20, 72),
+                (w - 24, sc_y0 + 16),
+                (w - 24, sc_y1 - 24),
+                (20, sc_y0 + 16),
             ]
             for px, py in sub_bg_points:
                 c = img.pixelColor(px, py)
@@ -95,7 +103,7 @@ class FloatingHUDRenderingTest(unittest.TestCase):
                 self.assertLess(
                     c.red(),
                     55,
-                    f"Subtitle backdrop pixel ({px},{py}) looks WHITE/bright instead of dark! rgba=({c.red()},{c.green()},{c.blue()},{c.alpha()})",
+                    f"Subtitle backdrop pixel ({px},{py}) looks bright/white instead of dark! rgba=({c.red()},{c.green()},{c.blue()},{c.alpha()})",
                 )
                 self.assertLess(c.green(), 55)
                 self.assertLess(c.blue(), 70)
@@ -107,7 +115,7 @@ class FloatingHUDRenderingTest(unittest.TestCase):
 
             # 4. Verify bright white subtitle text pixels exist inside the subtitle area
             bright_text_pixels = 0
-            for y in range(60, h - 10, 2):
+            for y in range(sc_y0 + 4, sc_y1 - 4, 2):
                 for x in range(16, w - 16, 3):
                     c = img.pixelColor(x, y)
                     if c.red() >= 190 and c.green() >= 190 and c.blue() >= 190 and c.alpha() >= 180:
@@ -139,6 +147,25 @@ class FloatingHUDRenderingTest(unittest.TestCase):
             self.assertEqual(geom_before, geom_after)
 
             hud.close()
+        finally:
+            coord.shutdown()
+
+    def test_settings_dialog_opens_fast_without_spawning_console_subprocess(self) -> None:
+        from livesub.core.coordinator import MeetingTranslatorCoordinator
+        from livesub.ui.settings_dialog import SettingsDialog
+
+        coord = MeetingTranslatorCoordinator()
+        try:
+            with mock.patch.object(subprocess, "check_output", side_effect=AssertionError("Must not spawn subprocess!")), \
+                 mock.patch.object(subprocess, "Popen", side_effect=AssertionError("Must not spawn subprocess!")):
+                t0 = time.monotonic()
+                dlg = SettingsDialog(coord)
+                dlg.load_from_coordinator()
+                dlg.show()
+                self.app.processEvents()
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 3.0, f"SettingsDialog took too long to open: {elapsed:.2f}s")
+                dlg.close()
         finally:
             coord.shutdown()
 

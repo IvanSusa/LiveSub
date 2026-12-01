@@ -51,6 +51,7 @@ class SettingsDialog(QDialog):
     _test_result_signal = Signal(bool, str)
     _models_fetched_signal = Signal(str, bool, str, object)
     _loopback_result_signal = Signal(bool, float, str)
+    _devices_refreshed_signal = Signal()
 
     def __init__(
         self,
@@ -74,6 +75,7 @@ class SettingsDialog(QDialog):
         self._test_result_signal.connect(self._on_test_result)
         self._models_fetched_signal.connect(self._on_models_fetched)
         self._loopback_result_signal.connect(self._on_loopback_test_result)
+        self._devices_refreshed_signal.connect(self._on_devices_refreshed)
 
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
@@ -630,7 +632,14 @@ class SettingsDialog(QDialog):
         return edit, wrap
 
     def _refresh_devices(self) -> None:
-        self.coordinator.refresh_hardware_catalogs()
+        self.refresh_devices_async()
+
+    def refresh_devices_async(self) -> None:
+        self.coordinator.refresh_hardware_catalogs_async(
+            on_done=lambda: self._devices_refreshed_signal.emit()
+        )
+
+    def _on_devices_refreshed(self) -> None:
         self._populate_device_combos()
         self._update_virtual_cable_status()
 
@@ -668,10 +677,8 @@ class SettingsDialog(QDialog):
             self._syncing = False
 
     def _update_virtual_cable_status(self) -> None:
-        from livesub.audio.meeting_virtual_mic import MeetingVirtualMicManager
-
         pairs = [p for p in self.coordinator.virtual_mic_pairs if not p.is_non_passthrough]
-        apps = MeetingVirtualMicManager.detect_running_meeting_apps()
+        apps = self.coordinator.running_meeting_apps
         app_hint = f"\n检测到运行中会议软件：{apps[0][0]}（{apps[0][1]}）" if apps else ""
         if pairs:
             p0 = pairs[0]

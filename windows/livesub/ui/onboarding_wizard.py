@@ -49,6 +49,7 @@ from livesub.ui.voice_clone_dialog import VoiceCloneDialog
 class OnboardingWizard(QDialog):
     _test_signal = Signal(bool, str)
     _models_signal = Signal(str, bool, str, object)
+    _devices_signal = Signal()
 
     TOTAL_STEPS = 5
 
@@ -67,6 +68,7 @@ class OnboardingWizard(QDialog):
 
         self._test_signal.connect(self._on_test_result)
         self._models_signal.connect(self._on_models_fetched)
+        self._devices_signal.connect(self._populate_device_combos)
 
         self._build_ui()
         self._load_current_config()
@@ -418,6 +420,7 @@ class OnboardingWizard(QDialog):
             self.loc_lang_combo.setCurrentIndex(max(0, self.loc_lang_combo.findData(cfg.local_target_language)))
             self.tts_chk.setChecked(cfg.local_tts_enabled)
             self.duplex_combo.setCurrentIndex(max(0, self.duplex_combo.findData(cfg.local_tts_duplex_mode)))
+            self._populate_device_combos()
             self._refresh_devices()
         finally:
             self._syncing = False
@@ -552,7 +555,9 @@ class OnboardingWizard(QDialog):
         cfg.local_tts_output_device_id = str(self.out_dev_combo.currentData() or "")
 
     def _refresh_devices(self) -> None:
-        self.coordinator.refresh_hardware_catalogs()
+        self.coordinator.refresh_hardware_catalogs_async(on_done=lambda: self._devices_signal.emit())
+
+    def _populate_device_combos(self) -> None:
         cfg = self.coordinator.config
 
         self.rem_dev_combo.clear()

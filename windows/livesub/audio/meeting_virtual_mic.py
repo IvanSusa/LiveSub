@@ -9,12 +9,12 @@ Addresses macOS reference guide B2, B3, B5, and Windows paired-endpoint architec
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
-import subprocess
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -134,24 +134,66 @@ class MeetingVirtualMicManager:
         return False
 
     @staticmethod
-    def detect_running_meeting_apps() -> List[Tuple[str, str]]:
+    def _list_windows_process_names_native() -> Set[str]:
+        """Enumerates running process names via Win32 CreateToolhelp32Snapshot (zero subprocess,
+        zero console window flash, <2ms execution time).
+        """
+        if os.name != "nt":
+            return set()
+        try:
+            from ctypes import wintypes
+
+            TH32CS_SNAPPROCESS = 0x00000002
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+            class PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", wintypes.LONG),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            kernel32 = ctypes.windll.kernel32
+            snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            if not snap or snap == INVALID_HANDLE_VALUE:
+                return set()
+            names: Set[str] = set()
+            try:
+                entry = PROCESSENTRY32W()
+                entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+                if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+                    while True:
+                        exe = str(entry.szExeFile).strip().lower()
+                        if exe:
+                            names.add(exe)
+                        if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                            break
+            finally:
+                kernel32.CloseHandle(snap)
+            return names
+        except Exception:
+            return set()
+
+    @classmethod
+    def detect_running_meeting_apps(cls) -> List[Tuple[str, str]]:
         """Returns list of `(app_display_name, mic_guide_step)` for currently running meeting apps on Windows."""
         if os.name != "nt":
             return []
-        try:
-            out = subprocess.check_output(
-                ["tasklist", "/FO", "CSV", "/NH"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=3,
-            ).lower()
-        except Exception:
+        running = cls._list_windows_process_names_native()
+        if not running:
             return []
 
         found: List[Tuple[str, str]] = []
         seen = set()
         for proc, name, guide in _MEETING_PROCESSES:
-            if proc in out and name not in seen:
+            if proc in running and name not in seen:
                 seen.add(name)
                 found.append((name, guide))
         return found

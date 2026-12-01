@@ -86,10 +86,12 @@ class MeetingTranslatorCoordinator:
         self.headphones_detected = False
         self._last_level_ui_notify = 0.0
 
-        # Hardware catalogs
+        # Hardware catalogs (cached in memory; refreshed asynchronously to never block GUI thread)
         self.loopback_devices: List[AudioDeviceInfo] = []
         self.input_devices: List[AudioDeviceInfo] = []
         self.output_devices: List[AudioDeviceInfo] = []
+        self.running_meeting_apps: List[Tuple[str, str]] = []
+        self._hw_refresh_in_flight = False
 
         # Transcript state
         self._accumulator = TranscriptAccumulator()
@@ -135,8 +137,8 @@ class MeetingTranslatorCoordinator:
         self.voice_clone_succeeded = False
         self._rec_timer_task: Optional[asyncio.Task[None]] = None
 
-        self.refresh_hardware_catalogs()
         self.refresh_sample_durations()
+        self.refresh_hardware_catalogs_async()
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
@@ -175,8 +177,45 @@ class MeetingTranslatorCoordinator:
 
     def refresh_hardware_catalogs(self) -> None:
         self.loopback_devices, self.input_devices, self.output_devices = AudioDeviceCatalog.list_devices()
+        self.running_meeting_apps = MeetingVirtualMicManager.detect_running_meeting_apps()
         self._update_headphone_flag()
         self._notify_ui()
+
+    def refresh_hardware_catalogs_async(self, on_done: Optional[Callable[[], None]] = None) -> None:
+        """Enumerates WASAPI devices & running meeting apps on a background thread so opening
+        Settings never blocks or stutters the Qt GUI thread.
+        """
+        if self._hw_refresh_in_flight:
+            return
+        self._hw_refresh_in_flight = True
+
+        async def _run() -> None:
+            try:
+                lb, ins, outs = await asyncio.to_thread(AudioDeviceCatalog.list_devices)
+                apps = await asyncio.to_thread(MeetingVirtualMicManager.detect_running_meeting_apps)
+                self.loopback_devices = lb
+                self.input_devices = ins
+                self.output_devices = outs
+                self.running_meeting_apps = apps
+                self._update_headphone_flag()
+                self._notify_ui()
+                if on_done is not None:
+                    on_done()
+            finally:
+                self._hw_refresh_in_flight = False
+
+        asyncio.run_coroutine_threadsafe(_run(), self._loop)
+
+    def _resolve_cached_output_device(self, device_id: str) -> Optional[AudioDeviceInfo]:
+        outs = self.output_devices
+        if device_id:
+            for d in outs:
+                if d.id == device_id:
+                    return d
+        for d in outs:
+            if d.is_default:
+                return d
+        return outs[0] if outs else None
 
     @property
     def virtual_cable_outputs(self) -> List[AudioDeviceInfo]:
@@ -198,7 +237,7 @@ class MeetingTranslatorCoordinator:
 
     def _update_headphone_flag(self) -> None:
         out_id = self._effective_output_device_id()
-        dev = AudioDeviceCatalog.resolve_device(out_id, want_output=True)
+        dev = self._resolve_cached_output_device(out_id)
         self.headphones_detected = is_likely_headphones(dev.name) if dev else False
 
     def set_meeting_mode(self, enabled: bool) -> Tuple[bool, str]:
@@ -649,9 +688,9 @@ class MeetingTranslatorCoordinator:
     def _current_local_tts_settings(self) -> LocalTTSSettings:
         lang = get_language(self.config.local_target_language)
         out_id = self._effective_output_device_id()
-        out_dev = AudioDeviceCatalog.resolve_device(out_id, want_output=True)
+        out_dev = self._resolve_cached_output_device(out_id)
         out_is_virtual = bool(out_dev and is_likely_virtual_device(out_dev.name)) or self.config.meeting_mode_enabled
-        mon_dev = AudioDeviceCatalog.resolve_device(self.config.meeting_monitor_device_id, want_output=True)
+        mon_dev = self._resolve_cached_output_device(self.config.meeting_monitor_device_id)
         mon_is_hp = bool(mon_dev and is_likely_headphones(mon_dev.name))
         return LocalTTSSettings(
             enabled=self.is_session_running and self.config.local_tts_enabled and self.config.local_enabled,
