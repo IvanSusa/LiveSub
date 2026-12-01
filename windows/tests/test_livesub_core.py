@@ -16,11 +16,14 @@ from pathlib import Path
 
 import numpy as np
 
+from livesub.audio.meeting_virtual_mic import MeetingVirtualMicManager
+from livesub.audio.wasapi_engine import detect_virtual_cable_outputs, is_likely_headphones
 from livesub.core.audio_dsp import (
     AudioChunkGate,
     AudioSampleRingBuffer,
     compute_decibels,
     encode_canonical_wav,
+    inspect_wav_quality,
     parse_wav_pcm,
     prepare_wav_for_voice_upload,
     resample_pcm16_to_mono,
@@ -33,15 +36,25 @@ from livesub.core.echo_guards import (
     sanitize_clause_for_tts,
 )
 from livesub.core.models import (
+    AudioDeviceInfo,
     ConfigStore,
     DuplexMode,
     LiveSubConfig,
     ProviderID,
     SpeakerTrack,
+    VoiceCloneProviderID,
+    extract_clean_model_id,
+    get_default_recommended_model,
     get_language,
+    get_recommended_models,
 )
 from livesub.core.transcript import TranscriptAccumulator, TranscriptExporter
-from livesub.providers import ProviderRegistry
+from livesub.providers import (
+    ProviderRegistry,
+    QwenVoiceCloneService,
+    derive_models_http_url,
+    merge_fetched_models,
+)
 from livesub.providers.doubao_provider import DoubaoASTProtocol
 from livesub.providers.gemini_provider import GeminiLiveProtocol, GeminiVoiceService
 from livesub.providers.openai_provider import CustomRealtimeProvider, OpenAIRealtimeProtocol
@@ -338,6 +351,161 @@ class LiveSubCoreTestSuite(unittest.TestCase):
     def test_language_bcp47_mapping(self) -> None:
         self.assertEqual(get_language("en").tts_bcp47, "en-US")
         self.assertEqual(get_language("zh-Hans").iso_short, "zh")
+
+    def test_recommended_models_and_live_merge(self) -> None:
+        for pid in ProviderID:
+            recs = get_recommended_models(pid.value)
+            self.assertGreater(len(recs), 0)
+            default_rec = get_default_recommended_model(pid.value)
+            self.assertIsNotNone(default_rec)
+
+        self.assertEqual(
+            extract_clean_model_id("gemini-3.5-live-translate-preview  [★ 推荐 · 实时同传]"),
+            "gemini-3.5-live-translate-preview",
+        )
+        self.assertEqual(
+            extract_clean_model_id("qwen3.8-livetranslate-flash-realtime · 推荐"),
+            "qwen3.8-livetranslate-flash-realtime",
+        )
+
+        merged = merge_fetched_models(
+            ProviderID.OPENAI.value,
+            ["gpt-4o-mini", "gpt-realtime-translate", "gpt-realtime-custom-2026"],
+        )
+        ids = [m.model_id for m in merged]
+        # No duplicates and recommended model comes first
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(ids[0], "gpt-realtime-translate")
+        self.assertIn("gpt-realtime-custom-2026", ids)
+        self.assertEqual(
+            derive_models_http_url("wss://relay.example.com/v1/realtime?model=foo"),
+            "https://relay.example.com/v1/models",
+        )
+
+    def test_voice_upload_clamp_quality_and_gemini_400_diagnostics(self) -> None:
+        # 31.5s clip must be safely clamped to <= 29.5s so Gemini never throws 400 (>30s)
+        long_pcm = _make_sine_pcm16(320.0, 31.5, rate=24_000, amp=0.25)
+        long_wav = encode_canonical_wav(long_pcm, sample_rate=24_000)
+        con_pcm = _make_sine_pcm16(260.0, 4.0, rate=24_000, amp=0.3)
+        con_wav = encode_canonical_wav(con_pcm, sample_rate=24_000)
+
+        body, src_dur, con_dur = GeminiVoiceService.build_create_voice_body(
+            source_wav=long_wav,
+            consent_wav=con_wav,
+            display_name="我的音色",
+            language_code="en-US",
+            include_language_code=False,
+        )
+        self.assertLessEqual(src_dur, 29.55)
+        self.assertGreaterEqual(src_dur, 29.0)
+        self.assertGreaterEqual(con_dur, 3.0)
+        self.assertNotIn("language_code", body["voice"])
+        self.assertEqual(body["voice"]["type"], "replicated")
+
+        # Silent audio must be caught locally before hitting the API
+        silent_wav = encode_canonical_wav(bytes(24_000 * 2 * 12), sample_rate=24_000)
+        diag = inspect_wav_quality(silent_wav, min_duration_sec=10.0, max_duration_sec=30.0)
+        self.assertTrue(diag.valid_wav)
+        self.assertLess(diag.rms_db, -50.0)
+        self.assertIsNotNone(diag.warning)
+
+        # Actionable Chinese diagnostics for 400 consent mismatch and 403 tier error
+        err_consent = GeminiVoiceService.format_voice_error(400, "Consent phrase didn't match")
+        self.assertIn("en-US", err_consent)
+        self.assertIn("阿里云千问", err_consent)
+        err_tier = GeminiVoiceService.format_voice_error(403, "Tier 1 required")
+        self.assertIn("Tier 1", err_tier)
+
+    def test_qwen_voice_clone_enrollment_payload_and_urls(self) -> None:
+        self.assertEqual(
+            QwenVoiceCloneService.customization_url("cn-beijing", ""),
+            "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization",
+        )
+        self.assertEqual(
+            QwenVoiceCloneService.customization_url("ap-southeast-1", ""),
+            "https://dashscope-intl.aliyuncs.com/api/v1/services/audio/tts/customization",
+        )
+        self.assertEqual(
+            QwenVoiceCloneService.customization_url("cn-beijing", "ws123"),
+            "https://ws123.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/customization",
+        )
+
+        wav = encode_canonical_wav(_make_sine_pcm16(300.0, 6.0, rate=24_000, amp=0.35), sample_rate=24_000)
+        payload = QwenVoiceCloneService.build_create_payload(
+            wav_bytes=wav,
+            display_name="我的千问音色",
+            target_model="qwen3-tts-vc-realtime",
+        )
+        self.assertEqual(payload["model"], "qwen-voice-enrollment")
+        self.assertEqual(payload["input"]["action"], "create")
+        self.assertEqual(payload["input"]["target_model"], "qwen3-tts-vc-realtime")
+        self.assertTrue(payload["input"]["audio"]["data"].startswith("data:audio/wav;base64,"))
+        self.assertTrue(payload["input"]["preferred_name"].isascii())
+
+    def test_multi_provider_voice_config_and_virtual_cable_detection(self) -> None:
+        cfg = LiveSubConfig(
+            provider=ProviderID.GEMINI.value,
+            voice_clone_provider=VoiceCloneProviderID.QWEN.value,
+            qwen_cloned_voice_id="qwen3-tts-vc-realtime-livesub-abc",
+            qwen_cloned_voice_name="张三声音",
+            onboarding_completed=True,
+        )
+        vp, vid, vname = cfg.active_cloned_voice_summary()
+        self.assertEqual((vp, vid, vname), ("qwen", "qwen3-tts-vc-realtime-livesub-abc", "张三声音"))
+        self.assertIsNotNone(cfg.missing_credentials_message())
+
+        devs = [
+            AudioDeviceInfo("out:Speakers", 0, "Realtek Speakers", 2, 48000, False, True, is_virtual=False),
+            AudioDeviceInfo("out:Steam", 2, "Steam Streaming Speakers", 2, 48000, False, True, is_virtual=True),
+            AudioDeviceInfo("out:CABLE Input", 1, "CABLE Input (VB-Audio Virtual Cable)", 2, 48000, False, True, is_virtual=True),
+        ]
+        inputs = [
+            AudioDeviceInfo("in:Mic", 3, "USB Microphone", 1, 48000, True, False, is_virtual=False),
+            AudioDeviceInfo("in:CABLE Output", 4, "CABLE Output (VB-Audio Virtual Cable)", 2, 48000, True, False, is_virtual=True),
+        ]
+        virtuals = detect_virtual_cable_outputs(devs)
+        self.assertGreaterEqual(len(virtuals), 1)
+        # B2 & B5: VB-Cable prioritized over Steam, paired with CABLE Output, and treated as echo-safe
+        pairs = MeetingVirtualMicManager.discover_pairs(devs, inputs)
+        self.assertEqual(pairs[0].output_device.id, "out:CABLE Input")
+        self.assertIsNotNone(pairs[0].input_device)
+        assert pairs[0].input_device is not None
+        self.assertEqual(pairs[0].input_device.id, "in:CABLE Output")
+        self.assertTrue(pairs[-1].is_non_passthrough)
+        self.assertTrue(is_likely_headphones("CABLE Input (VB-Audio Virtual Cable)"))
+        self.assertFalse(is_likely_headphones("Steam Streaming Speakers"))
+        self.assertTrue(
+            MeetingVirtualMicManager.is_device_matching_virtual_input(
+                "in:CABLE Output", "out:CABLE Input", devs, inputs
+            )
+        )
+
+    def test_cross_lingual_repeated_utterance_echo_guard_b7(self) -> None:
+        guard = EchoLoopGuard()
+        guard.record_user_utterance("我们把上线时间定在下周二吧", now=100.0)
+        # 4s later while TTS is audible (<1.2s), nearly identical Chinese echo must be rejected
+        self.assertTrue(
+            guard.detect_repeated_utterance_echo(
+                "我们把上线时间定在下周二",
+                seconds_since_tts_audible=0.3,
+                now=104.0,
+            )
+        )
+        # Different sentence or when TTS is silent must pass
+        self.assertFalse(
+            guard.detect_repeated_utterance_echo(
+                "接下来看下测试进度",
+                seconds_since_tts_audible=0.3,
+                now=104.5,
+            )
+        )
+        self.assertFalse(
+            guard.detect_repeated_utterance_echo(
+                "我们把上线时间定在下周二",
+                seconds_since_tts_audible=2.5,
+                now=104.0,
+            )
+        )
 
 
 if __name__ == "__main__":

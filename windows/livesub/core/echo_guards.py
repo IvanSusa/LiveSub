@@ -130,6 +130,7 @@ class EchoLoopGuard:
         self.window_seconds = window_seconds
         self._spoken_tts: Deque[Tuple[float, str]] = deque(maxlen=40)
         self._recent_tokens: Deque[Tuple[float, str]] = deque(maxlen=12)
+        self._recent_user_utterances: Deque[Tuple[float, str]] = deque(maxlen=20)
 
     @staticmethod
     def contains_cjk(text: str) -> bool:
@@ -139,6 +140,48 @@ class EchoLoopGuard:
         with self._lock:
             self._spoken_tts.clear()
             self._recent_tokens.clear()
+            self._recent_user_utterances.clear()
+
+    def record_user_utterance(self, text: str, now: Optional[float] = None) -> None:
+        ts = now if now is not None else time.monotonic()
+        compact = _compact_chars(text)
+        if len(compact) < 4:
+            return
+        with self._lock:
+            self._recent_user_utterances.append((ts, compact))
+
+    def detect_repeated_utterance_echo(
+        self,
+        input_text: str,
+        seconds_since_tts_audible: float,
+        now: Optional[float] = None,
+    ) -> bool:
+        """B7 fix: catches cross-lingual echo where speaker English TTS is re-transcribed by ASR back
+        into almost the exact same Chinese sentence the user spoke 2-15 seconds earlier.
+        """
+        if seconds_since_tts_audible >= 1.2:
+            return False
+        compact = _compact_chars(input_text)
+        if len(compact) < 4:
+            return False
+        in_bigrams = _char_bigrams(compact)
+        if not in_bigrams:
+            return False
+        ts = now if now is not None else time.monotonic()
+        with self._lock:
+            candidates = [
+                prev
+                for prev_ts, prev in self._recent_user_utterances
+                if 1.8 <= (ts - prev_ts) <= 15.0
+            ]
+        for prev in candidates:
+            prev_bigrams = _char_bigrams(prev)
+            if not prev_bigrams:
+                continue
+            overlap = len(in_bigrams & prev_bigrams) / float(min(len(in_bigrams), len(prev_bigrams)))
+            if overlap >= 0.80:
+                return True
+        return False
 
     def record_spoken_tts(self, text: str, now: Optional[float] = None) -> None:
         ts = now if now is not None else time.monotonic()
@@ -248,3 +291,13 @@ def max_expected_tts_duration_seconds(text: str) -> float:
 def _normalize_words(text: str) -> str:
     cleaned = re.sub(r"[^a-z0-9\u4e00-\u9fff\s]+", " ", text.lower())
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _compact_chars(text: str) -> str:
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", text.lower())
+
+
+def _char_bigrams(compact: str) -> set[str]:
+    if len(compact) < 2:
+        return {compact} if compact else set()
+    return {compact[i : i + 2] for i in range(len(compact) - 1)}

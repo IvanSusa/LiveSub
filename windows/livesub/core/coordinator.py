@@ -1,5 +1,5 @@
 """Central coordinator connecting Windows WASAPI audio capture, pluggable translation providers,
-echo/hallucination guards, local TTS, voice replication, and UI observers.
+echo/hallucination guards, local TTS, multi-provider voice replication, model catalog, and UI observers.
 """
 
 from __future__ import annotations
@@ -11,14 +11,22 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from livesub.audio.local_tts import LocalTTSEngine, LocalTTSSettings
+from livesub.audio.meeting_virtual_mic import MeetingVirtualMicManager, VirtualMicPair
 from livesub.audio.wasapi_engine import (
     AudioCaptureStream,
     AudioDeviceCatalog,
     PCMStreamPlayer,
     VoiceSampleRecorder,
+    detect_virtual_cable_outputs,
     is_likely_headphones,
+    is_likely_virtual_device,
 )
-from livesub.core.audio_dsp import compute_decibels, wav_duration_seconds
+from livesub.core.audio_dsp import (
+    compute_decibels,
+    inspect_wav_quality,
+    prepare_wav_for_voice_upload,
+    wav_duration_seconds,
+)
 from livesub.core.echo_guards import EchoBargeInGate, EchoLoopGuard
 from livesub.core.logger import LiveSubLogger
 from livesub.core.models import (
@@ -31,17 +39,23 @@ from livesub.core.models import (
     SpeakerTrack,
     SubtitleSegment,
     TrackConnectionState,
+    VoiceCloneProviderID,
     get_language,
     get_voice_samples_dir,
 )
 from livesub.core.transcript import TranscriptAccumulator, TranscriptExporter
 from livesub.providers import (
+    ClonedVoiceInfo,
+    ElevenLabsVoiceCloneService,
     GeminiVoiceService,
+    ModelOption,
     ProviderEvent,
     ProviderEventType,
     ProviderRegistry,
+    QwenVoiceCloneService,
     RealtimeTranslateProvider,
     SessionOptions,
+    fetch_available_models,
 )
 
 
@@ -70,6 +84,7 @@ class MeetingTranslatorCoordinator:
         self.last_banner_error: Optional[str] = None
         self.elapsed_seconds = 0
         self.headphones_detected = False
+        self._last_level_ui_notify = 0.0
 
         # Hardware catalogs
         self.loopback_devices: List[AudioDeviceInfo] = []
@@ -108,7 +123,7 @@ class MeetingTranslatorCoordinator:
         self._local_provider: Optional[RealtimeTranslateProvider] = None
         self._timer_task: Optional[asyncio.Task[None]] = None
 
-        # Voice replication ("我的音色") state
+        # Multi-provider Voice Replication ("我的音色") state
         self._sample_recorder = VoiceSampleRecorder()
         self.recording_sample_kind: Optional[str] = None  # "reference" | "consent" | None
         self.recording_level = 0.0
@@ -135,6 +150,12 @@ class MeetingTranslatorCoordinator:
         if cb is not None:
             cb()
 
+    def _notify_ui_throttled_level(self, speaking_changed: bool) -> None:
+        now = time.monotonic()
+        if speaking_changed or (now - self._last_level_ui_notify) >= 0.12:
+            self._last_level_ui_notify = now
+            self._notify_ui()
+
     def save_config(self, restart_if_needed: bool = False) -> None:
         self._store.save(self.config)
         self._remote_capture.update_gate(self.config.silence_gate_enabled, self.config.silence_threshold_db)
@@ -148,8 +169,8 @@ class MeetingTranslatorCoordinator:
             )
             self._local_tts.apply(self._current_local_tts_settings())
             if restart_if_needed:
-                self.stop_session()
-                self.start_session()
+                self.restart_session()
+                return
         self._notify_ui()
 
     def refresh_hardware_catalogs(self) -> None:
@@ -157,9 +178,78 @@ class MeetingTranslatorCoordinator:
         self._update_headphone_flag()
         self._notify_ui()
 
+    @property
+    def virtual_cable_outputs(self) -> List[AudioDeviceInfo]:
+        pairs = self.virtual_mic_pairs
+        return [p.output_device for p in pairs if not p.is_non_passthrough]
+
+    @property
+    def virtual_mic_pairs(self) -> List[VirtualMicPair]:
+        return MeetingVirtualMicManager.discover_pairs(self.output_devices, self.input_devices)
+
+    def _effective_output_device_id(self) -> str:
+        if self.config.meeting_mode_enabled:
+            if self.config.meeting_output_device_id:
+                return self.config.meeting_output_device_id
+            vc = self.virtual_cable_outputs
+            if vc:
+                return vc[0].id
+        return self.config.local_tts_output_device_id
+
     def _update_headphone_flag(self) -> None:
-        dev = AudioDeviceCatalog.resolve_device(self.config.local_tts_output_device_id, want_output=True)
+        out_id = self._effective_output_device_id()
+        dev = AudioDeviceCatalog.resolve_device(out_id, want_output=True)
         self.headphones_detected = is_likely_headphones(dev.name) if dev else False
+
+    def set_meeting_mode(self, enabled: bool) -> Tuple[bool, str]:
+        """Toggles direct-to-meeting virtual mic mode ('入麦'). Auto-selects best VB-Cable output,
+        enables continuous interpretation, and protects against mic self-loop.
+        """
+        if enabled:
+            pairs = [p for p in self.virtual_mic_pairs if not p.is_non_passthrough]
+            if not pairs:
+                self.last_banner_error = "未检测到 VB-Cable 等直通虚拟声卡，请先在「⚙ 设置 → TTS 与我的音色」安装免费 VB-Cable。"
+                self._notify_ui()
+                return False, self.last_banner_error
+            chosen = next(
+                (p for p in pairs if p.output_device.id == self.config.meeting_output_device_id),
+                pairs[0],
+            )
+            self.config.meeting_output_device_id = chosen.output_device.id
+            self.config.meeting_mode_enabled = True
+            self.config.local_tts_enabled = True
+            self.config.local_tts_duplex_mode = DuplexMode.CONTINUOUS_HEADPHONES.value
+            # Self-loop guard: if local mic accidentally points to the paired CABLE Output, reset to system default mic
+            if MeetingVirtualMicManager.is_device_matching_virtual_input(
+                self.config.local_input_device_id,
+                chosen.output_device.id,
+                self.output_devices,
+                self.input_devices,
+            ):
+                self.config.local_input_device_id = ""
+            self.last_banner_error = None
+            self.save_config(restart_if_needed=False)
+            return True, f"已开启虚拟麦入麦（输出：{chosen.output_device.name} · 会议软件麦克风选：{chosen.meeting_mic_label}）"
+        self.config.meeting_mode_enabled = False
+        self.config.meeting_passthrough_enabled = False
+        self.save_config(restart_if_needed=False)
+        return True, "已关闭虚拟麦入麦模式。"
+
+    def set_meeting_passthrough(self, enabled: bool) -> None:
+        """Toggles low-latency original voice passthrough ('原声') directly into the virtual mic."""
+        if enabled and not self.config.meeting_mode_enabled:
+            return
+        self.config.meeting_passthrough_enabled = enabled
+        if enabled:
+            self._local_tts.flush_playback()
+        self.save_config(restart_if_needed=False)
+
+    def run_virtual_mic_loopback_test(self, output_device_id: str, on_done: Callable[[bool, float, str], None]) -> None:
+        async def _run() -> None:
+            ok, db, msg = await asyncio.to_thread(MeetingVirtualMicManager.run_loopback_test, output_device_id)
+            on_done(ok, db, msg)
+
+        asyncio.run_coroutine_threadsafe(_run(), self._loop)
 
     @property
     def active_provider_label(self) -> str:
@@ -167,6 +257,14 @@ class MeetingTranslatorCoordinator:
             return ProviderID(self.config.provider).short_label
         except ValueError:
             return self.config.provider
+
+    @property
+    def missing_credentials_message(self) -> Optional[str]:
+        return self.config.missing_credentials_message()
+
+    @property
+    def has_hidden_history_on_hud(self) -> bool:
+        return self.hud_visible_start_index > 0 and not self.hud_segments and bool(self.all_segments)
 
     @property
     def is_continuous_interpretation(self) -> bool:
@@ -211,11 +309,27 @@ class MeetingTranslatorCoordinator:
         else:
             self.start_session()
 
+    def restart_session(self) -> None:
+        if not self.is_session_running:
+            return
+        self.stop_session()
+        asyncio.run_coroutine_threadsafe(self._delayed_restart_async(), self._loop)
+
+    async def _delayed_restart_async(self) -> None:
+        await asyncio.sleep(0.18)
+        if not self.is_session_running:
+            self.start_session()
+
     def start_session(self) -> None:
         if self.is_session_running:
             return
         if not self.config.remote_enabled and not self.config.local_enabled:
             self.last_banner_error = "请至少开启「对方声音」或「我的麦克风」中的一路音频。"
+            self._notify_ui()
+            return
+        missing = self.missing_credentials_message
+        if missing:
+            self.last_banner_error = missing
             self._notify_ui()
             return
         if self.recording_sample_kind is not None:
@@ -314,9 +428,10 @@ class MeetingTranslatorCoordinator:
             asyncio.run_coroutine_threadsafe(provider.send_audio_chunk(chunk), self._loop)
 
         def _on_level(level: float, speaking: bool) -> None:
+            changed = speaking != self.remote_speaking
             self.remote_audio_level = level
             self.remote_speaking = speaking
-            self._notify_ui()
+            self._notify_ui_throttled_level(changed)
 
         try:
             self._remote_capture.start(self.config.remote_device_id, _on_chunk, _on_level)
@@ -352,7 +467,14 @@ class MeetingTranslatorCoordinator:
         )
         await provider.connect(opts)
 
+        def _on_raw_pcm16k(raw_chunk: bytes) -> None:
+            if self.config.meeting_mode_enabled and self.config.meeting_passthrough_enabled:
+                self._local_tts.feed_passthrough_pcm16k(raw_chunk)
+
         def _on_chunk(chunk: bytes) -> None:
+            # While original-voice passthrough ('原声') is active, pause sending mic to translation API
+            if self.config.meeting_mode_enabled and self.config.meeting_passthrough_enabled:
+                return
             db = compute_decibels(chunk)
             gated = self._echo_gate.process(
                 chunk=chunk,
@@ -368,12 +490,19 @@ class MeetingTranslatorCoordinator:
 
         def _on_level(level: float, speaking: bool) -> None:
             suppressed = self._echo_gate.is_suppressing_echo(self._local_tts.seconds_since_audible_output)
+            new_speaking = False if suppressed else speaking
+            changed = new_speaking != self.local_speaking
             self.local_audio_level = 0.0 if suppressed else level
-            self.local_speaking = False if suppressed else speaking
-            self._notify_ui()
+            self.local_speaking = new_speaking
+            self._notify_ui_throttled_level(changed)
 
         try:
-            self._local_capture.start(self.config.local_input_device_id, _on_chunk, _on_level)
+            self._local_capture.start(
+                self.config.local_input_device_id,
+                _on_chunk,
+                _on_level,
+                on_raw_pcm16k=_on_raw_pcm16k,
+            )
         except Exception as exc:
             self.local_state = TrackConnectionState.ERROR
             self.last_banner_error = f"麦克风捕获失败：{exc}"
@@ -399,7 +528,23 @@ class MeetingTranslatorCoordinator:
 
         if event.kind == ProviderEventType.INPUT_TRANSCRIPT and event.text:
             LiveSubLogger.log(f"Transcript-{track.value}", f"IN: {event.text}")
-            tts_recent = self._local_tts.seconds_since_audible_output < 3.0
+            secs_audible = self._local_tts.seconds_since_audible_output
+            tts_recent = secs_audible < 3.0
+            if (
+                track is SpeakerTrack.REMOTE
+                and self.config.meeting_mode_enabled
+                and self.config.meeting_monitor_enabled
+                and self._local_tts.seconds_since_monitor_audible < 2.5
+            ):
+                # Windows WASAPI Loopback protection when user enables headphone monitor
+                if self._echo_loop_guard.is_likely_self_echo(
+                    input_text=event.text,
+                    detected_language=event.language_code,
+                    target_language=self.config.local_target_language,
+                    echo_target_language=False,
+                    is_tts_recently_active=True,
+                ):
+                    return
             if (
                 track is SpeakerTrack.LOCAL
                 and self.config.local_tts_enabled
@@ -407,6 +552,12 @@ class MeetingTranslatorCoordinator:
             ):
                 if self._echo_loop_guard.record_and_detect_repetition_loop(event.text):
                     self._trigger_loop_breaker(f"input repetition: {event.text}")
+                    return
+                if self._echo_loop_guard.detect_repeated_utterance_echo(
+                    input_text=event.text,
+                    seconds_since_tts_audible=secs_audible,
+                ):
+                    self._suppress_local_turn_tts = True
                     return
                 if self._echo_loop_guard.is_likely_self_echo(
                     input_text=event.text,
@@ -420,6 +571,7 @@ class MeetingTranslatorCoordinator:
                     return
                 if EchoLoopGuard.contains_cjk(event.text):
                     self._suppress_local_turn_tts = False
+                    self._echo_loop_guard.record_user_utterance(event.text)
 
             self._accumulator.append_input(
                 speaker=track,
@@ -496,15 +648,35 @@ class MeetingTranslatorCoordinator:
 
     def _current_local_tts_settings(self) -> LocalTTSSettings:
         lang = get_language(self.config.local_target_language)
+        out_id = self._effective_output_device_id()
+        out_dev = AudioDeviceCatalog.resolve_device(out_id, want_output=True)
+        out_is_virtual = bool(out_dev and is_likely_virtual_device(out_dev.name)) or self.config.meeting_mode_enabled
+        mon_dev = AudioDeviceCatalog.resolve_device(self.config.meeting_monitor_device_id, want_output=True)
+        mon_is_hp = bool(mon_dev and is_likely_headphones(mon_dev.name))
         return LocalTTSSettings(
             enabled=self.is_session_running and self.config.local_tts_enabled and self.config.local_enabled,
             mode=LocalTTSEngineMode(self.config.local_tts_engine),
-            output_device_id=self.config.local_tts_output_device_id,
-            volume=self.config.local_tts_volume,
+            output_device_id=out_id,
+            volume=1.0 if self.config.meeting_mode_enabled else self.config.local_tts_volume,
             speech_rate=self.config.local_tts_speech_rate,
             target_language_bcp47=lang.tts_bcp47,
+            output_is_virtual_cable=out_is_virtual,
+            monitor_enabled=self.config.meeting_mode_enabled and self.config.meeting_monitor_enabled,
+            monitor_device_id=self.config.meeting_monitor_device_id,
+            monitor_volume=self.config.meeting_monitor_volume,
+            monitor_is_headphones=mon_is_hp,
+            passthrough_enabled=self.config.meeting_mode_enabled and self.config.meeting_passthrough_enabled,
+            voice_clone_provider=self.config.voice_clone_provider,
             gemini_api_key=self.config.gemini_api_key.strip(),
             my_voice_id=self.config.my_voice_id.strip(),
+            qwen_api_key=self.config.qwen_api_key.strip(),
+            qwen_region=self.config.qwen_region.strip() or "cn-beijing",
+            qwen_workspace_id=self.config.qwen_workspace_id.strip(),
+            qwen_cloned_voice_id=self.config.qwen_cloned_voice_id.strip(),
+            qwen_cloned_voice_model=self.config.qwen_cloned_voice_model.strip() or "qwen3-tts-vc-realtime",
+            elevenlabs_api_key=self.config.elevenlabs_api_key.strip(),
+            elevenlabs_voice_id=self.config.elevenlabs_voice_id.strip(),
+            elevenlabs_model=self.config.elevenlabs_model.strip() or "eleven_flash_v2_5",
             custom_tts_url=self.config.custom_tts_url.strip(),
             custom_tts_api_key=self.config.custom_tts_api_key.strip(),
             custom_tts_model=self.config.custom_tts_model.strip(),
@@ -574,7 +746,20 @@ class MeetingTranslatorCoordinator:
 
         asyncio.run_coroutine_threadsafe(_run(), self._loop)
 
-    # MARK: - Voice Sample Recording & Gemini Voice Replication
+    def fetch_models_for_provider(
+        self,
+        provider_id: str,
+        on_done: Callable[[bool, str, List[ModelOption]], None],
+    ) -> None:
+        cfg_snapshot = LiveSubConfig.from_dict(self.config.to_dict())
+
+        async def _run() -> None:
+            ok, msg, options = await fetch_available_models(provider_id, cfg_snapshot)
+            on_done(ok, msg, options)
+
+        asyncio.run_coroutine_threadsafe(_run(), self._loop)
+
+    # MARK: - Voice Sample Recording & Multi-Provider Voice Replication
 
     def sample_path(self, kind: str) -> Path:
         return get_voice_samples_dir() / f"{kind}.wav"
@@ -589,11 +774,34 @@ class MeetingTranslatorCoordinator:
         self.reference_sample_seconds = _dur(self.sample_path("reference"))
         self.consent_sample_seconds = _dur(self.sample_path("consent"))
 
+    def import_sample_wav(self, kind: str, source_file: Path) -> Tuple[bool, str]:
+        """Imports a user-supplied WAV file as reference or consent sample (normalizes to 24kHz canonical WAV)."""
+        try:
+            raw = source_file.read_bytes()
+            max_dur = 29.5 if kind == "reference" else 14.5
+            diag = inspect_wav_quality(raw, min_duration_sec=2.5 if kind == "consent" else 5.0, max_duration_sec=30.0)
+            if not diag.valid_wav:
+                return False, diag.warning or "仅支持标准 PCM/Float WAV 文件。"
+            prepared = prepare_wav_for_voice_upload(raw, trim_silence=(kind == "consent"), max_duration_sec=max_dur)
+            dst = self.sample_path(kind)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(prepared)
+            self.refresh_sample_durations()
+            dur = self.reference_sample_seconds if kind == "reference" else self.consent_sample_seconds
+            self.voice_clone_succeeded = True
+            self.voice_clone_message = f"已导入「{source_file.name}」（{dur:.1f} 秒，24kHz 标准单声道 WAV）。"
+            self._notify_ui()
+            return True, self.voice_clone_message
+        except Exception as exc:
+            self.voice_clone_succeeded = False
+            self.voice_clone_message = f"导入音频失败：{exc}"
+            self._notify_ui()
+            return False, self.voice_clone_message
+
     def start_sample_recording(self, kind: str) -> None:
         if self.recording_sample_kind is not None:
             return
-        stopped = self.is_session_running
-        if stopped:
+        if self.is_session_running:
             self.stop_session()
 
         self.recording_sample_kind = kind
@@ -624,7 +832,8 @@ class MeetingTranslatorCoordinator:
             return
 
         async def _poll() -> None:
-            limit = 30.0 if kind == "reference" else 15.0
+            # Auto-stop at 28.5s for reference so we NEVER exceed Gemini's hard 30.0s cap!
+            limit = 28.5 if kind == "reference" else 13.5
             while self.recording_sample_kind == kind:
                 await asyncio.sleep(0.15)
                 self.recording_seconds = self._sample_recorder.recorded_seconds
@@ -644,74 +853,136 @@ class MeetingTranslatorCoordinator:
         self.recording_sample_kind = None
         self.recording_level = 0.0
         self.refresh_sample_durations()
-        if kind == "reference":
-            if secs < 10.0 or secs > 30.5:
+        sample_p = self.sample_path(kind)
+        diag = inspect_wav_quality(sample_p.read_bytes(), min_duration_sec=2.5, max_duration_sec=30.0) if sample_p.exists() else None
+        if diag and diag.rms_db < -50.0:
+            self.voice_clone_succeeded = False
+            self.voice_clone_message = f"录音音量过低（{diag.rms_db:.1f} dB），几乎无声！请检查麦克风选择或调大麦克风增益后重录。"
+        elif kind == "reference":
+            min_req = 10.0 if self.config.voice_clone_provider == VoiceCloneProviderID.GEMINI.value else 5.0
+            if secs < min_req:
                 self.voice_clone_succeeded = False
-                self.voice_clone_message = f"参考音频时长 {secs:.1f} 秒，需要 10–30 秒，请重录。"
+                self.voice_clone_message = f"参考音频时长 {secs:.1f} 秒，当前服务商建议至少 {min_req:.0f}–28 秒，请重录。"
             else:
                 self.voice_clone_succeeded = True
-                self.voice_clone_message = f"参考音频已录好（{secs:.1f} 秒）。"
+                self.voice_clone_message = f"参考音频已录好（{secs:.1f} 秒，音质正常）。"
         else:
-            if secs < 3.0:
+            if secs < 2.5:
                 self.voice_clone_succeeded = False
                 self.voice_clone_message = f"授权声明仅 {secs:.1f} 秒，请完整清晰念完。"
             else:
                 self.voice_clone_succeeded = True
-                self.voice_clone_message = f"授权声明已录好（{secs:.1f} 秒），两段齐备后可点击「生成我的音色」。"
+                self.voice_clone_message = f"授权声明已录好（{secs:.1f} 秒），两段齐备后可点击「生成复刻音色」。"
         self._notify_ui()
 
     def play_sample(self, kind: str) -> None:
         p = self.sample_path(kind)
         if not p.exists():
             return
-        self._local_tts.apply(LocalTTSSettings(enabled=True, output_device_id=self.config.local_tts_output_device_id, volume=self.config.local_tts_volume))
+        self._local_tts.apply(
+            LocalTTSSettings(
+                enabled=True,
+                output_device_id=self.config.local_tts_output_device_id,
+                volume=self.config.local_tts_volume,
+            )
+        )
         self._local_tts._player.enqueue_wav_bytes(p.read_bytes())
 
     @property
     def can_create_my_voice(self) -> bool:
-        return (
-            10.0 <= self.reference_sample_seconds <= 30.5
-            and self.consent_sample_seconds >= 3.0
-            and not self.voice_clone_busy
-        )
+        if self.voice_clone_busy or self.recording_sample_kind is not None:
+            return False
+        vp = self.config.voice_clone_provider
+        if vp == VoiceCloneProviderID.GEMINI.value:
+            return 10.0 <= self.reference_sample_seconds <= 30.5 and self.consent_sample_seconds >= 2.5
+        if vp in (VoiceCloneProviderID.QWEN.value, VoiceCloneProviderID.ELEVENLABS.value):
+            return self.reference_sample_seconds >= 5.0
+        return True
 
-    def create_my_voice(self, display_name: str) -> None:
-        if not self.can_create_my_voice:
+    def create_my_voice(
+        self,
+        display_name: str,
+        provider_override: Optional[str] = None,
+    ) -> None:
+        vp = provider_override or self.config.voice_clone_provider
+        self.config.voice_clone_provider = vp
+        if self.voice_clone_busy:
             return
+
         ref_p = self.sample_path("reference")
         con_p = self.sample_path("consent")
-        if not ref_p.exists() or not con_p.exists():
+        if vp != VoiceCloneProviderID.CUSTOM.value and not ref_p.exists():
             self.voice_clone_succeeded = False
-            self.voice_clone_message = "未找到录音文件，请重录。"
+            self.voice_clone_message = "尚未录制或导入参考音频，请先录制 10–25 秒清晰人声。"
+            self._notify_ui()
+            return
+        if vp == VoiceCloneProviderID.GEMINI.value and not con_p.exists():
+            self.voice_clone_succeeded = False
+            self.voice_clone_message = "Gemini 声音复刻需要额外录制「② 授权声明」音频。"
             self._notify_ui()
             return
 
         self.voice_clone_busy = True
         self.voice_clone_succeeded = True
-        self.voice_clone_message = f"正在优化音量并上传核验（{self.config.consent_language}），约需 10–40 秒…"
+        provider_label = VoiceCloneProviderID(vp).short_label if vp in VoiceCloneProviderID._value2member_map_ else vp
+        self.voice_clone_message = f"正在优化音质并提交至「{provider_label}」克隆，约需 5–35 秒…"
         self._notify_ui()
 
-        ref_bytes = ref_p.read_bytes()
-        con_bytes = con_p.read_bytes()
-        api_key = self.config.gemini_api_key.strip()
-        lang_code = self.config.consent_language
+        ref_bytes = ref_p.read_bytes() if ref_p.exists() else b""
+        con_bytes = con_p.read_bytes() if con_p.exists() else b""
+        cfg_snap = LiveSubConfig.from_dict(self.config.to_dict())
         name = display_name.strip() or "我的音色"
 
         async def _run() -> None:
             try:
-                voice = await GeminiVoiceService.create_replicated_voice(
-                    api_key=api_key,
-                    source_wav=ref_bytes,
-                    consent_wav=con_bytes,
-                    display_name=name,
-                    language_code=lang_code,
-                )
-                self.config.my_voice_id = voice.id
-                self.config.my_voice_name = voice.display_name
-                self.config.local_tts_engine = LocalTTSEngineMode.GEMINI_MY_VOICE.value
-                self.save_config()
-                self.voice_clone_succeeded = True
-                self.voice_clone_message = f"已生成「{voice.display_name}」（{voice.id}），并切换为当前 TTS 引擎。"
+                if vp == VoiceCloneProviderID.QWEN.value:
+                    info = await QwenVoiceCloneService.create_voice(
+                        api_key=cfg_snap.qwen_api_key,
+                        source_wav=ref_bytes,
+                        display_name=name,
+                        target_model=cfg_snap.qwen_cloned_voice_model or QwenVoiceCloneService.DEFAULT_TARGET_MODEL,
+                        region=cfg_snap.qwen_region,
+                        workspace_id=cfg_snap.qwen_workspace_id,
+                    )
+                    self.config.qwen_cloned_voice_id = info.voice_id
+                    self.config.qwen_cloned_voice_name = info.display_name
+                    self.config.qwen_cloned_voice_model = info.model
+                    self.config.local_tts_engine = LocalTTSEngineMode.GEMINI_MY_VOICE.value
+                    self.save_config()
+                    self.voice_clone_succeeded = True
+                    self.voice_clone_message = (
+                        f"✅ 阿里云千问音色复刻成功！「{info.display_name}」（{info.voice_id}），已设为当前 TTS 音色。"
+                    )
+                elif vp == VoiceCloneProviderID.ELEVENLABS.value:
+                    info = await ElevenLabsVoiceCloneService.create_voice(
+                        api_key=cfg_snap.elevenlabs_api_key,
+                        source_wav=ref_bytes,
+                        display_name=name,
+                    )
+                    self.config.elevenlabs_voice_id = info.voice_id
+                    self.config.elevenlabs_voice_name = info.display_name
+                    self.config.local_tts_engine = LocalTTSEngineMode.GEMINI_MY_VOICE.value
+                    self.save_config()
+                    self.voice_clone_succeeded = True
+                    self.voice_clone_message = (
+                        f"✅ ElevenLabs 音色复刻成功！「{info.display_name}」（{info.voice_id}），已设为当前 TTS 音色。"
+                    )
+                else:
+                    voice = await GeminiVoiceService.create_replicated_voice(
+                        api_key=cfg_snap.gemini_api_key,
+                        source_wav=ref_bytes,
+                        consent_wav=con_bytes,
+                        display_name=name,
+                        language_code=cfg_snap.consent_language,
+                    )
+                    self.config.my_voice_id = voice.id
+                    self.config.my_voice_name = voice.display_name
+                    self.config.local_tts_engine = LocalTTSEngineMode.GEMINI_MY_VOICE.value
+                    self.save_config()
+                    self.voice_clone_succeeded = True
+                    self.voice_clone_message = (
+                        f"✅ Gemini 音色复刻成功！「{voice.display_name}」（{voice.id}），已设为当前 TTS 音色。"
+                    )
             except Exception as exc:
                 self.voice_clone_succeeded = False
                 self.voice_clone_message = str(exc)
@@ -721,19 +992,94 @@ class MeetingTranslatorCoordinator:
 
         asyncio.run_coroutine_threadsafe(_run(), self._loop)
 
-    def delete_my_voice(self) -> None:
-        vid = self.config.my_voice_id.strip()
-        if not vid:
-            return
-        api_key = self.config.gemini_api_key.strip()
+    def fetch_cloud_cloned_voices(
+        self,
+        provider_id: str,
+        on_done: Callable[[bool, str, List[ClonedVoiceInfo]], None],
+    ) -> None:
+        cfg_snap = LiveSubConfig.from_dict(self.config.to_dict())
+
+        async def _run() -> None:
+            try:
+                if provider_id == VoiceCloneProviderID.QWEN.value:
+                    voices = await QwenVoiceCloneService.list_voices(
+                        api_key=cfg_snap.qwen_api_key,
+                        region=cfg_snap.qwen_region,
+                        workspace_id=cfg_snap.qwen_workspace_id,
+                    )
+                    on_done(True, f"已读取阿里云百炼云端音色 {len(voices)} 个。", voices)
+                elif provider_id == VoiceCloneProviderID.ELEVENLABS.value:
+                    voices = await ElevenLabsVoiceCloneService.list_voices(api_key=cfg_snap.elevenlabs_api_key)
+                    on_done(True, f"已读取 ElevenLabs 音色 {len(voices)} 个。", voices)
+                elif provider_id == VoiceCloneProviderID.GEMINI.value:
+                    raw = await GeminiVoiceService.list_replicated_voices(api_key=cfg_snap.gemini_api_key)
+                    voices = [
+                        ClonedVoiceInfo(
+                            provider="gemini",
+                            voice_id=v.id,
+                            display_name=v.display_name,
+                            model=GeminiVoiceService.TTS_MODEL,
+                        )
+                        for v in raw
+                    ]
+                    on_done(True, f"已读取 Gemini 云端复刻音色 {len(voices)} 个。", voices)
+                else:
+                    on_done(True, "自定义克隆音色请直接填写 Voice ID。", [])
+            except Exception as exc:
+                on_done(False, str(exc), [])
+
+        asyncio.run_coroutine_threadsafe(_run(), self._loop)
+
+    def apply_cloned_voice(self, info: ClonedVoiceInfo) -> None:
+        self.config.voice_clone_provider = info.provider
+        if info.provider == VoiceCloneProviderID.QWEN.value:
+            self.config.qwen_cloned_voice_id = info.voice_id
+            self.config.qwen_cloned_voice_name = info.display_name
+            if info.model:
+                self.config.qwen_cloned_voice_model = info.model
+        elif info.provider == VoiceCloneProviderID.ELEVENLABS.value:
+            self.config.elevenlabs_voice_id = info.voice_id
+            self.config.elevenlabs_voice_name = info.display_name
+        elif info.provider == VoiceCloneProviderID.GEMINI.value:
+            self.config.my_voice_id = info.voice_id
+            self.config.my_voice_name = info.display_name
+        self.config.local_tts_engine = LocalTTSEngineMode.GEMINI_MY_VOICE.value
+        self.voice_clone_succeeded = True
+        self.voice_clone_message = f"✅ 已绑定「{info.display_name}」（{info.voice_id}）。"
+        self.save_config()
+
+    def delete_my_voice(self, provider_override: Optional[str] = None) -> None:
+        vp = provider_override or self.config.voice_clone_provider
+        cfg_snap = LiveSubConfig.from_dict(self.config.to_dict())
         self.voice_clone_busy = True
         self._notify_ui()
 
         async def _run() -> None:
             try:
-                await GeminiVoiceService.delete_voice(api_key=api_key, voice_id=vid)
-                self.config.my_voice_id = ""
-                self.config.my_voice_name = ""
+                if vp == VoiceCloneProviderID.QWEN.value and cfg_snap.qwen_cloned_voice_id.strip():
+                    await QwenVoiceCloneService.delete_voice(
+                        api_key=cfg_snap.qwen_api_key,
+                        voice_id=cfg_snap.qwen_cloned_voice_id.strip(),
+                        region=cfg_snap.qwen_region,
+                        workspace_id=cfg_snap.qwen_workspace_id,
+                    )
+                    self.config.qwen_cloned_voice_id = ""
+                    self.config.qwen_cloned_voice_name = ""
+                elif vp == VoiceCloneProviderID.ELEVENLABS.value and cfg_snap.elevenlabs_voice_id.strip():
+                    await ElevenLabsVoiceCloneService.delete_voice(
+                        api_key=cfg_snap.elevenlabs_api_key,
+                        voice_id=cfg_snap.elevenlabs_voice_id.strip(),
+                    )
+                    self.config.elevenlabs_voice_id = ""
+                    self.config.elevenlabs_voice_name = ""
+                elif cfg_snap.my_voice_id.strip():
+                    await GeminiVoiceService.delete_voice(
+                        api_key=cfg_snap.gemini_api_key,
+                        voice_id=cfg_snap.my_voice_id.strip(),
+                    )
+                    self.config.my_voice_id = ""
+                    self.config.my_voice_name = ""
+
                 if self.config.local_tts_engine == LocalTTSEngineMode.GEMINI_MY_VOICE.value:
                     self.config.local_tts_engine = LocalTTSEngineMode.PROVIDER_NATIVE.value
                 self.save_config()

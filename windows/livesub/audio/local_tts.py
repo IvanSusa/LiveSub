@@ -1,6 +1,10 @@
 """Real-time local translated voice output router supporting:
 1. Current provider's native 24 kHz audio stream (Gemini / Qwen real-time clone / OpenAI / Doubao)
-2. Gemini My Voice (replicated voice via gemini-3.8-flash-tts with language lock + hallucination guard)
+2. Multi-provider Cloned Voice ("我的复刻音色"):
+   - Google Gemini (`gemini-3.8-flash-tts`) with language lock + hallucination guard
+   - Alibaba Cloud DashScope / Qwen (`qwen3-tts-vc-realtime` / `qwen3-tts-vc`)
+   - ElevenLabs Instant Voice Cloning (`eleven_flash_v2_5`)
+   - Custom OpenAI-compatible cloned voice endpoint
 3. Windows offline system TTS (SAPI5 via pyttsx3, routed to any Windows output device / VB-Cable)
 4. Custom OpenAI-compatible `/v1/audio/speech` TTS (ElevenLabs / Cartesia / OpenAI / Fish Audio)
 """
@@ -16,11 +20,16 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from livesub.audio.wasapi_engine import PCMStreamPlayer
+from livesub.core.audio_dsp import resample_pcm16_to_mono
 from livesub.core.echo_guards import max_expected_tts_duration_seconds, sanitize_clause_for_tts
 from livesub.core.logger import LiveSubLogger
-from livesub.core.models import LocalTTSEngineMode
+from livesub.core.models import LocalTTSEngineMode, VoiceCloneProviderID
 from livesub.core.transcript import TranscriptAccumulator
 from livesub.providers.gemini_provider import GeminiVoiceService
+from livesub.providers.voice_clone_services import (
+    ElevenLabsVoiceCloneService,
+    QwenVoiceCloneService,
+)
 
 
 @dataclass
@@ -31,8 +40,26 @@ class LocalTTSSettings:
     volume: float = 0.90
     speech_rate: float = 1.05
     target_language_bcp47: str = "en-US"
+    # Multi-provider voice cloning fields
+    voice_clone_provider: str = VoiceCloneProviderID.GEMINI.value
     gemini_api_key: str = ""
     my_voice_id: str = ""
+    qwen_api_key: str = ""
+    qwen_region: str = "cn-beijing"
+    qwen_workspace_id: str = ""
+    qwen_cloned_voice_id: str = ""
+    qwen_cloned_voice_model: str = "qwen3-tts-vc-realtime"
+    elevenlabs_api_key: str = ""
+    elevenlabs_voice_id: str = ""
+    elevenlabs_model: str = "eleven_flash_v2_5"
+    # Direct-to-Meeting Virtual Mic (dual-bus + passthrough + B5 echo-safe flag)
+    output_is_virtual_cable: bool = False
+    monitor_enabled: bool = False
+    monitor_device_id: str = ""
+    monitor_volume: float = 0.45
+    monitor_is_headphones: bool = False
+    passthrough_enabled: bool = False
+    # Custom OpenAI-compatible TTS fields
     custom_tts_url: str = ""
     custom_tts_api_key: str = ""
     custom_tts_model: str = ""
@@ -48,6 +75,8 @@ class LocalTTSEngine:
         self._loop = loop
         self._lock = threading.Lock()
         self._player = PCMStreamPlayer(on_activity_changed=on_speaking_changed)
+        self._monitor_player = PCMStreamPlayer()
+        self._passthrough_player = PCMStreamPlayer(prebuffer_seconds=0.035)
         self._settings = LocalTTSSettings()
         self._pending_text = ""
         self._generation = 0
@@ -59,26 +88,81 @@ class LocalTTSEngine:
 
     @property
     def seconds_since_audible_output(self) -> float:
+        """B5 fix: when primary output is a virtual cable (zero room speaker leak) and monitor
+        is off or on headphones, return +inf so EchoBargeInGate never falsely mutes the user's mic.
+        """
+        with self._lock:
+            s = self._settings
+        if s.output_is_virtual_cable:
+            if not s.monitor_enabled or s.monitor_is_headphones:
+                return float("inf")
+            return self._monitor_player.seconds_since_audible_output
         return self._player.seconds_since_audible_output
+
+    @property
+    def seconds_since_monitor_audible(self) -> float:
+        return self._monitor_player.seconds_since_audible_output
 
     def hold_playback(self, seconds: float) -> None:
         self._player.hold_playback(seconds)
+        self._monitor_player.hold_playback(seconds)
 
     def apply(self, settings: LocalTTSSettings) -> None:
         with self._lock:
-            changed_mode = (self._settings.mode != settings.mode) or (not settings.enabled)
+            changed_mode = (
+                self._settings.mode != settings.mode
+                or self._settings.voice_clone_provider != settings.voice_clone_provider
+                or not settings.enabled
+            )
             self._settings = settings
             if changed_mode:
                 self._pending_text = ""
                 self._generation += 1
                 self._chain_tail = None
-        self._player.set_enabled(settings.enabled, settings.volume, settings.output_device_id)
+        main_active = settings.enabled and not settings.passthrough_enabled
+        self._player.set_enabled(main_active, settings.volume, settings.output_device_id)
+        mon_active = main_active and settings.monitor_enabled and settings.output_is_virtual_cable
+        self._monitor_player.set_enabled(mon_active, settings.monitor_volume, settings.monitor_device_id)
+        pass_active = settings.output_is_virtual_cable and settings.passthrough_enabled
+        self._passthrough_player.set_enabled(pass_active, 1.0, settings.output_device_id)
+
+    def feed_passthrough_pcm16k(self, pcm16k_mono: bytes) -> None:
+        """Routes raw 16kHz microphone PCM directly to virtual mic at 24kHz (~35ms latency, no monitor echo)."""
+        with self._lock:
+            active = self._settings.output_is_virtual_cable and self._settings.passthrough_enabled
+        if not active or not pcm16k_mono:
+            return
+        pcm24k = resample_pcm16_to_mono(pcm16k_mono, src_rate=16_000, src_channels=1, dst_rate=24_000)
+        if pcm24k:
+            self._passthrough_player.enqueue_pcm24k_int16(pcm24k)
+
+    def _enqueue_audio_pcm24k(self, pcm_bytes: bytes, flush_tail: bool = False) -> None:
+        self._player.enqueue_pcm24k_int16(pcm_bytes)
+        if flush_tail:
+            self._player.flush_stream_tail()
+        with self._lock:
+            mon = self._settings.monitor_enabled and self._settings.output_is_virtual_cable
+        if mon:
+            self._monitor_player.enqueue_pcm24k_int16(pcm_bytes)
+            if flush_tail:
+                self._monitor_player.flush_stream_tail()
+
+    def _enqueue_audio_wav(self, wav_bytes: bytes) -> None:
+        self._player.enqueue_wav_bytes(wav_bytes)
+        with self._lock:
+            mon = self._settings.monitor_enabled and self._settings.output_is_virtual_cable
+        if mon:
+            self._monitor_player.enqueue_wav_bytes(wav_bytes)
 
     def handle_provider_native_pcm24k(self, pcm_bytes: bytes) -> None:
         with self._lock:
-            active = self._settings.enabled and self._settings.mode == LocalTTSEngineMode.PROVIDER_NATIVE
+            active = (
+                self._settings.enabled
+                and not self._settings.passthrough_enabled
+                and self._settings.mode == LocalTTSEngineMode.PROVIDER_NATIVE
+            )
         if active:
-            self._player.enqueue_pcm24k_int16(pcm_bytes)
+            self._enqueue_audio_pcm24k(pcm_bytes, flush_tail=False)
 
     def handle_translated_text_fragment(self, fragment: str) -> None:
         with self._lock:
@@ -114,15 +198,33 @@ class LocalTTSEngine:
         forced = LocalTTSSettings(**{**settings.__dict__, "enabled": True})
         self.apply(forced)
         if forced.mode == LocalTTSEngineMode.GEMINI_MY_VOICE:
+            vp = forced.voice_clone_provider
+            if vp == VoiceCloneProviderID.QWEN.value:
+                if not forced.qwen_cloned_voice_id:
+                    return "尚未生成「阿里云千问复刻音色」，请点击「声音复刻」按钮录制生成。"
+                self._dispatch_clause(text, forced)
+                return "正在用你的阿里云千问复刻音色合成试听…"
+            if vp == VoiceCloneProviderID.ELEVENLABS.value:
+                if not forced.elevenlabs_voice_id:
+                    return "尚未生成「ElevenLabs 复刻音色」，请点击「声音复刻」按钮录制生成。"
+                self._dispatch_clause(text, forced)
+                return "正在用你的 ElevenLabs 复刻音色合成试听…"
+            if vp == VoiceCloneProviderID.CUSTOM.value:
+                if not forced.custom_tts_url or not forced.custom_tts_api_key:
+                    return "请先在声音复刻或自定义 TTS 中填写地址与 API Key。"
+                self._dispatch_clause(text, forced)
+                return "正在用你的自定义复刻音色合成试听…"
             if not forced.my_voice_id:
-                return "尚未生成「我的音色」，请先在下方录制并生成。"
+                return "尚未生成「Gemini 我的音色」，请点击「声音复刻」按钮录制生成。"
             self._dispatch_clause(text, forced)
             return "正在用你的 Gemini 复刻音色合成试听…"
+
         if forced.mode == LocalTTSEngineMode.CUSTOM_OPENAI_TTS:
             if not forced.custom_tts_url or not forced.custom_tts_api_key:
                 return "请先填写自定义 TTS 地址与 API Key。"
             self._dispatch_clause(text, forced)
             return "正在通过自定义 TTS 接口合成试听…"
+
         self._dispatch_clause(text, LocalTTSSettings(**{**forced.__dict__, "mode": LocalTTSEngineMode.WINDOWS_SYSTEM}))
         if forced.mode == LocalTTSEngineMode.PROVIDER_NATIVE:
             return "已向所选输出设备播放本地试听（同传时将直接播放当前模型原生 24kHz 语音流）。"
@@ -134,6 +236,7 @@ class LocalTTSEngine:
             self._generation += 1
             self._chain_tail = None
         self._player.flush()
+        self._monitor_player.flush()
 
     def stop(self) -> None:
         with self._lock:
@@ -141,6 +244,8 @@ class LocalTTSEngine:
             self._generation += 1
             self._chain_tail = None
         self._player.stop()
+        self._monitor_player.stop()
+        self._passthrough_player.stop()
 
     # MARK: - Clause extraction
 
@@ -190,7 +295,7 @@ class LocalTTSEngine:
             synth_task = asyncio.create_task(
                 self._synthesize_custom_tts(clean_text, settings)
                 if use_custom
-                else self._synthesize_my_voice_guarded(clean_text, settings)
+                else self._synthesize_cloned_voice(clean_text, settings)
             )
 
             async def _play_in_order() -> None:
@@ -208,10 +313,9 @@ class LocalTTSEngine:
                     return
                 audio_bytes, is_wav = result
                 if is_wav:
-                    self._player.enqueue_wav_bytes(audio_bytes)
+                    self._enqueue_audio_wav(audio_bytes)
                 else:
-                    self._player.enqueue_pcm24k_int16(audio_bytes)
-                    self._player.flush_stream_tail()
+                    self._enqueue_audio_pcm24k(audio_bytes, flush_tail=True)
 
             tail = asyncio.create_task(_play_in_order())
             with self._lock:
@@ -219,7 +323,63 @@ class LocalTTSEngine:
 
         asyncio.run_coroutine_threadsafe(_submit(), self._loop)
 
-    async def _synthesize_my_voice_guarded(
+    async def _synthesize_cloned_voice(
+        self,
+        clean_text: str,
+        settings: LocalTTSSettings,
+    ) -> Optional[tuple[bytes, bool]]:
+        vp = settings.voice_clone_provider
+        if vp == VoiceCloneProviderID.QWEN.value:
+            return await self._synthesize_qwen_cloned(clean_text, settings)
+        if vp == VoiceCloneProviderID.ELEVENLABS.value:
+            return await self._synthesize_elevenlabs_cloned(clean_text, settings)
+        if vp == VoiceCloneProviderID.CUSTOM.value:
+            return await self._synthesize_custom_tts(clean_text, settings)
+        return await self._synthesize_gemini_my_voice_guarded(clean_text, settings)
+
+    async def _synthesize_qwen_cloned(
+        self,
+        clean_text: str,
+        settings: LocalTTSSettings,
+    ) -> Optional[tuple[bytes, bool]]:
+        if not settings.qwen_cloned_voice_id or not settings.qwen_api_key:
+            return None
+        try:
+            audio, is_wav = await QwenVoiceCloneService.synthesize(
+                api_key=settings.qwen_api_key,
+                voice_id=settings.qwen_cloned_voice_id,
+                text=clean_text,
+                model=settings.qwen_cloned_voice_model,
+                region=settings.qwen_region,
+                workspace_id=settings.qwen_workspace_id,
+            )
+            LiveSubLogger.log("QwenMyVoice", f"synth ok bytes={len(audio)} text='{clean_text}'")
+            return audio, is_wav
+        except Exception as exc:
+            LiveSubLogger.log("QwenMyVoice", f"synthesize failed: {exc}")
+            return None
+
+    async def _synthesize_elevenlabs_cloned(
+        self,
+        clean_text: str,
+        settings: LocalTTSSettings,
+    ) -> Optional[tuple[bytes, bool]]:
+        if not settings.elevenlabs_voice_id or not settings.elevenlabs_api_key:
+            return None
+        try:
+            audio, is_wav = await ElevenLabsVoiceCloneService.synthesize(
+                api_key=settings.elevenlabs_api_key,
+                voice_id=settings.elevenlabs_voice_id,
+                text=clean_text,
+                model=settings.elevenlabs_model,
+            )
+            LiveSubLogger.log("ElevenLabsVoice", f"synth ok bytes={len(audio)} text='{clean_text}'")
+            return audio, is_wav
+        except Exception as exc:
+            LiveSubLogger.log("ElevenLabsVoice", f"synthesize failed: {exc}")
+            return None
+
+    async def _synthesize_gemini_my_voice_guarded(
         self,
         clean_text: str,
         settings: LocalTTSSettings,
@@ -318,4 +478,4 @@ class LocalTTSEngine:
 
         wav = await asyncio.to_thread(_render)
         if wav:
-            self._player.enqueue_wav_bytes(wav)
+            self._enqueue_audio_wav(wav)

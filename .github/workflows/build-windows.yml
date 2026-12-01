@@ -1,0 +1,106 @@
+name: Build LiveSub Windows EXE Installer
+
+on:
+  push:
+    branches:
+      - main
+      - "IvanSusa/**"
+    paths:
+      - "windows/**"
+      - ".github/workflows/build-windows.yml"
+  tags:
+    - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.2.0)"
+        required: false
+        default: "1.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        working-directory: windows
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run Windows core unit tests
+        working-directory: windows
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "."
+          python -m unittest discover -s tests -v
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.version }}"
+          if (-not $ver) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $ver = "${{ github.ref_name }}".TrimStart("v")
+            } else {
+              $ver = "1.2.0"
+            }
+          }
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build LiveSub bundle with PyInstaller
+        working-directory: windows
+        run: pyinstaller --noconfirm --clean LiveSub.spec
+
+      - name: Build single-file Installer EXE with Inno Setup
+        working-directory: windows
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = (Get-Command iscc).Source
+          }
+          & $iscc "/DAppVersion=${{ steps.meta.outputs.version }}" "installer\LiveSubSetup.iss"
+
+      - name: Build standalone Portable EXE (no install needed)
+        working-directory: windows
+        run: |
+          pyinstaller --noconfirm --onefile --windowed --name "LiveSub-Portable-${{ steps.meta.outputs.version }}-x64" --hidden-import pyaudiowpatch --hidden-import pyttsx3.drivers --hidden-import pyttsx3.drivers.sapi5 --hidden-import websockets --hidden-import httpx --collect-submodules livesub main.py
+
+      - name: Generate SHA-256 checksums
+        working-directory: windows/dist
+        shell: pwsh
+        run: |
+          Get-FileHash -Algorithm SHA256 LiveSub-Setup-*.exe, LiveSub-Portable-*.exe |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
+            Out-File -Encoding utf8 SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload Windows EXE Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveSub-Windows-${{ steps.meta.outputs.version }}-x64
+          path: |
+            windows/dist/LiveSub-Setup-*.exe
+            windows/dist/LiveSub-Portable-*.exe
+            windows/dist/SHA256SUMS.txt
+
+      - name: Attach Windows EXE to GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            windows/dist/LiveSub-Setup-*.exe
+            windows/dist/LiveSub-Portable-*.exe
+            windows/dist/SHA256SUMS.txt

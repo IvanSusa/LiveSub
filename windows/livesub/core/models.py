@@ -1,4 +1,6 @@
-"""Data models, supported languages, pluggable provider configs, and persistent settings."""
+"""Data models, supported languages, pluggable provider configs, recommended model catalog,
+and persistent settings.
+"""
 
 from __future__ import annotations
 
@@ -49,19 +51,44 @@ class ProviderID(str, Enum):
         }[self]
 
 
+class VoiceCloneProviderID(str, Enum):
+    GEMINI = "gemini"
+    QWEN = "qwen"
+    ELEVENLABS = "elevenlabs"
+    CUSTOM = "custom"
+
+    @property
+    def display_name(self) -> str:
+        return {
+            VoiceCloneProviderID.GEMINI: "Google Gemini 声音复刻 (gemini-3.8-flash-tts)",
+            VoiceCloneProviderID.QWEN: "阿里云百炼 · 通义千问声音复刻 (国内直连 · 免授权语句)",
+            VoiceCloneProviderID.ELEVENLABS: "ElevenLabs Instant Voice Cloning (多语种高拟真)",
+            VoiceCloneProviderID.CUSTOM: "自定义 OpenAI 兼容克隆音色 (Cartesia / Fish Audio 等)",
+        }[self]
+
+    @property
+    def short_label(self) -> str:
+        return {
+            VoiceCloneProviderID.GEMINI: "Gemini 复刻",
+            VoiceCloneProviderID.QWEN: "阿里云千问复刻",
+            VoiceCloneProviderID.ELEVENLABS: "ElevenLabs",
+            VoiceCloneProviderID.CUSTOM: "自定义克隆",
+        }[self]
+
+
 class LocalTTSEngineMode(str, Enum):
     PROVIDER_NATIVE = "provider_native"
-    GEMINI_MY_VOICE = "gemini_my_voice"
+    GEMINI_MY_VOICE = "gemini_my_voice"  # Kept value for backwards config compatibility; routes via voice_clone_provider
     WINDOWS_SYSTEM = "windows_system"
     CUSTOM_OPENAI_TTS = "custom_openai_tts"
 
     @property
     def display_name(self) -> str:
         return {
-            LocalTTSEngineMode.PROVIDER_NATIVE: "当前同传模型原生语音（推荐，零额外延迟）",
-            LocalTTSEngineMode.GEMINI_MY_VOICE: "Gemini 我的音色（声音复刻 · 跨引擎可用）",
+            LocalTTSEngineMode.PROVIDER_NATIVE: "当前同传模型原生语音（推荐，超低延迟）",
+            LocalTTSEngineMode.GEMINI_MY_VOICE: "我的复刻音色（支持 Gemini / 阿里云千问 / ElevenLabs）",
             LocalTTSEngineMode.WINDOWS_SYSTEM: "Windows 本地离线系统语音（SAPI5）",
-            LocalTTSEngineMode.CUSTOM_OPENAI_TTS: "自定义 OpenAI 兼容 TTS（ElevenLabs / Cartesia 等）",
+            LocalTTSEngineMode.CUSTOM_OPENAI_TTS: "自定义 OpenAI 兼容 TTS（/v1/audio/speech）",
         }[self]
 
     @property
@@ -100,6 +127,141 @@ class SubtitleDisplayMode(str, Enum):
             SubtitleDisplayMode.BILINGUAL_ORIGINAL_FIRST: "双语（原文优先）",
             SubtitleDisplayMode.TRANSLATION_ONLY: "仅显示译文",
         }[self]
+
+
+@dataclass(frozen=True)
+class ModelRecommendation:
+    model_id: str
+    badge: str
+    note: str
+    recommended: bool = False
+
+
+RECOMMENDED_MODELS: Dict[str, List[ModelRecommendation]] = {
+    ProviderID.GEMINI.value: [
+        ModelRecommendation(
+            "gemini-3.5-live-translate-preview",
+            "★ 推荐 · 实时同传",
+            "官方原生双向实时同传，70+ 语种，低延迟（~0.4s）",
+            recommended=True,
+        ),
+        ModelRecommendation(
+            "gemini-3.8-live",
+            "实时语音",
+            "Gemini 3.8 Live 实时多模态语音模型",
+        ),
+        ModelRecommendation(
+            "gemini-3.1-flash-live-preview",
+            "轻量快速",
+            "Gemini 3.1 Flash Live 实时语音备选",
+        ),
+        ModelRecommendation(
+            "gemini-2.5-flash-native-audio-preview-12-2025",
+            "兼容备选",
+            "Gemini 2.5 Flash 原生音频兼容模型",
+        ),
+    ],
+    ProviderID.QWEN.value: [
+        ModelRecommendation(
+            "qwen3.8-livetranslate-flash-realtime",
+            "★ 推荐 · 国内直连",
+            "北京/新加坡节点直连，原生免费实时克隆本人声音",
+            recommended=True,
+        ),
+        ModelRecommendation(
+            "qwen3.5-livetranslate-flash-realtime",
+            "稳定备选",
+            "Qwen 3.5 实时同传，低延迟稳定版",
+        ),
+        ModelRecommendation(
+            "qwen3-livetranslate-flash-realtime",
+            "经典版",
+            "Qwen 3 实时同传基础版",
+        ),
+        ModelRecommendation(
+            "qwen-omni-turbo-realtime",
+            "全模态备选",
+            "通义全模态实时语音备选模型",
+        ),
+    ],
+    ProviderID.OPENAI.value: [
+        ModelRecommendation(
+            "gpt-realtime-translate",
+            "★ 推荐 · 专用同传",
+            "OpenAI 专用实时翻译模型，句法准确、延迟低",
+            recommended=True,
+        ),
+        ModelRecommendation(
+            "gpt-realtime-2",
+            "通用语音 2.0",
+            "OpenAI 通用实时语音 2.0（同传指令模式）",
+        ),
+        ModelRecommendation(
+            "gpt-realtime",
+            "标准版",
+            "OpenAI 通用实时语音标准版",
+        ),
+        ModelRecommendation(
+            "gpt-4o-realtime-preview",
+            "兼容备选",
+            "GPT-4o Realtime 兼容旧版网关/中转",
+        ),
+    ],
+    ProviderID.DOUBAO.value: [
+        ModelRecommendation(
+            "volc.service_type.10053",
+            "★ 推荐 · 同传 2.0",
+            "火山引擎豆包同声传译 2.0，国内直连 + 跨语种同音色迁移",
+            recommended=True,
+        ),
+        ModelRecommendation(
+            "volc.service_type.10054",
+            "扩展资源",
+            "控制台若分配独立同传资源 ID 可选或手动填写",
+        ),
+    ],
+    ProviderID.CUSTOM_REALTIME.value: [
+        ModelRecommendation(
+            "gpt-realtime-translate",
+            "★ 推荐模板",
+            "适用于 OpenAI 兼容中转网关 / Azure OpenAI",
+            recommended=True,
+        ),
+        ModelRecommendation(
+            "eleven-realtime-v1",
+            "ElevenLabs",
+            "ElevenLabs Realtime 兼容接口示例",
+        ),
+        ModelRecommendation(
+            "qwen3.8-livetranslate-flash-realtime",
+            "千问网关",
+            "自建或代理网关转发千问实时模型",
+        ),
+    ],
+}
+
+
+def get_recommended_models(provider_id: str) -> List[ModelRecommendation]:
+    return list(RECOMMENDED_MODELS.get(provider_id, []))
+
+
+def get_default_recommended_model(provider_id: str) -> Optional[ModelRecommendation]:
+    models = RECOMMENDED_MODELS.get(provider_id, [])
+    for m in models:
+        if m.recommended:
+            return m
+    return models[0] if models else None
+
+
+def extract_clean_model_id(raw_text: str) -> str:
+    """Strips UI recommendation tags like ' · ★ 推荐' if a display label was entered or copied."""
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+    for sep in ("  [", " · ", " — ", " (", " ★"):
+        if sep in text:
+            text = text.split(sep, 1)[0].strip()
+    return text
 
 
 @dataclass(frozen=True)
@@ -237,10 +399,30 @@ class LiveSubConfig:
     local_tts_speech_rate: float = 1.05
     local_tts_duplex_mode: str = DuplexMode.SMART_TURN_TAKING.value
 
-    # Gemini My Voice (Voice Replication)
+    # Direct-to-Meeting Virtual Mic ("送入会议 / 入麦" + "原声直通" + 可选耳机耳返)
+    meeting_mode_enabled: bool = False
+    meeting_output_device_id: str = ""
+    meeting_monitor_enabled: bool = False
+    meeting_monitor_device_id: str = ""
+    meeting_monitor_volume: float = 0.45
+    meeting_passthrough_enabled: bool = False
+
+    # Multi-provider Voice Replication ("我的复刻音色")
+    voice_clone_provider: str = VoiceCloneProviderID.GEMINI.value
     my_voice_id: str = ""
     my_voice_name: str = ""
     consent_language: str = "zh-CN"
+
+    # Alibaba Cloud DashScope / Qwen Voice Cloning (qwen-voice-enrollment)
+    qwen_cloned_voice_id: str = ""
+    qwen_cloned_voice_name: str = ""
+    qwen_cloned_voice_model: str = "qwen3-tts-vc-realtime"
+
+    # ElevenLabs Instant Voice Cloning
+    elevenlabs_api_key: str = ""
+    elevenlabs_voice_id: str = ""
+    elevenlabs_voice_name: str = ""
+    elevenlabs_model: str = "eleven_flash_v2_5"
 
     # Custom OpenAI-compatible TTS endpoint (e.g. ElevenLabs / Cartesia / OpenAI /v1/audio/speech)
     custom_tts_url: str = "https://api.openai.com/v1/audio/speech"
@@ -248,7 +430,7 @@ class LiveSubConfig:
     custom_tts_model: str = "gpt-4o-mini-tts"
     custom_tts_voice: str = "alloy"
 
-    # HUD appearance & geometry
+    # HUD appearance, geometry & onboarding
     display_mode: str = SubtitleDisplayMode.BILINGUAL_TRANSLATION_FIRST.value
     font_size: int = 18
     hud_opacity: float = 0.84
@@ -256,6 +438,53 @@ class LiveSubConfig:
     hud_always_on_top: bool = True
     hud_locked: bool = False
     hud_geometry: Optional[List[int]] = None  # [x, y, w, h]
+    onboarding_completed: bool = False
+
+    def has_credentials_for(self, provider_id: Optional[str] = None) -> bool:
+        pid = provider_id or self.provider
+        if pid == ProviderID.GEMINI.value:
+            return bool(self.gemini_api_key.strip())
+        if pid == ProviderID.QWEN.value:
+            return bool(self.qwen_api_key.strip())
+        if pid == ProviderID.OPENAI.value:
+            return bool(self.openai_api_key.strip())
+        if pid == ProviderID.DOUBAO.value:
+            return bool(self.doubao_app_key.strip() and self.doubao_access_key.strip())
+        if pid == ProviderID.CUSTOM_REALTIME.value:
+            return bool(self.custom_ws_url.strip() and self.custom_api_key.strip())
+        return False
+
+    def has_any_provider_credentials(self) -> bool:
+        return any(self.has_credentials_for(p.value) for p in ProviderID)
+
+    def missing_credentials_message(self, provider_id: Optional[str] = None) -> Optional[str]:
+        pid = provider_id or self.provider
+        if self.has_credentials_for(pid):
+            return None
+        if pid == ProviderID.GEMINI.value:
+            return "尚未配置 Gemini API Key，请点击「⚙ 设置 → 模型与 API」填入。"
+        if pid == ProviderID.QWEN.value:
+            return "尚未配置阿里云百炼 DashScope API Key，请点击「⚙ 设置」填入。"
+        if pid == ProviderID.OPENAI.value:
+            return "尚未配置 OpenAI API Key，请点击「⚙ 设置」填入。"
+        if pid == ProviderID.DOUBAO.value:
+            return "尚未配置火山引擎 App Key 与 Access Key，请点击「⚙ 设置」填入。"
+        if pid == ProviderID.CUSTOM_REALTIME.value:
+            if not self.custom_ws_url.strip():
+                return "尚未配置自定义 Realtime WSS 地址与 API Key，请点击「⚙ 设置」填入。"
+            return "尚未配置自定义 Realtime API Key，请点击「⚙ 设置」填入。"
+        return "尚未配置当前翻译引擎的 API 密钥，请点击「⚙ 设置」填入。"
+
+    def active_cloned_voice_summary(self) -> tuple[str, str, str]:
+        """Returns `(provider_id, voice_id, voice_name)` for the currently selected clone provider."""
+        vp = self.voice_clone_provider
+        if vp == VoiceCloneProviderID.QWEN.value:
+            return vp, self.qwen_cloned_voice_id.strip(), self.qwen_cloned_voice_name.strip() or "千问复刻音色"
+        if vp == VoiceCloneProviderID.ELEVENLABS.value:
+            return vp, self.elevenlabs_voice_id.strip(), self.elevenlabs_voice_name.strip() or "ElevenLabs 音色"
+        if vp == VoiceCloneProviderID.CUSTOM.value:
+            return vp, self.custom_tts_voice.strip(), self.custom_tts_voice.strip() or "自定义音色"
+        return VoiceCloneProviderID.GEMINI.value, self.my_voice_id.strip(), self.my_voice_name.strip() or "我的音色"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -308,6 +537,8 @@ class ConfigStore:
             cfg.doubao_app_key = os.environ.get("DOUBAO_APP_KEY") or ""
         if not cfg.doubao_access_key:
             cfg.doubao_access_key = os.environ.get("DOUBAO_ACCESS_KEY") or ""
+        if not cfg.elevenlabs_api_key:
+            cfg.elevenlabs_api_key = os.environ.get("ELEVENLABS_API_KEY") or ""
         return cfg
 
     def save(self, cfg: LiveSubConfig) -> None:

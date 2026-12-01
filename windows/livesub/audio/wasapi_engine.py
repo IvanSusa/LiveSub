@@ -37,12 +37,21 @@ def _import_pyaudio() -> Any:
 
 
 _VIRTUAL_KEYWORDS = ("vb-audio", "cable", "voicemeeter", "virtual", "blackhole", "loopback", "steam streaming")
+_NON_PASSTHROUGH_VIRTUAL_KEYWORDS = ("steam streaming",)
 _HEADPHONE_KEYWORDS = ("headphone", "headset", "airpods", "earbuds", "buds", "耳机", "earphone", "bluetooth", "hands-free")
 
 
+def is_likely_virtual_device(device_name: str) -> bool:
+    low = (device_name or "").lower()
+    return any(k in low for k in _VIRTUAL_KEYWORDS) and not any(k in low for k in _NON_PASSTHROUGH_VIRTUAL_KEYWORDS)
+
+
 def is_likely_headphones(device_name: str) -> bool:
-    low = device_name.lower()
-    return any(k in low for k in _HEADPHONE_KEYWORDS)
+    """Returns True for headphones/headsets OR passthrough virtual audio cables (B5 fix: virtual cables
+    route inside software with zero room speaker echo).
+    """
+    low = (device_name or "").lower()
+    return any(k in low for k in _HEADPHONE_KEYWORDS) or is_likely_virtual_device(device_name)
 
 
 class AudioDeviceCatalog:
@@ -213,6 +222,7 @@ class AudioCaptureStream:
         device_id: str,
         on_chunk: ChunkCallback,
         on_level: LevelCallback,
+        on_raw_pcm16k: Optional[ChunkCallback] = None,
     ) -> str:
         """Starts audio capture. Returns the human-readable name of the opened device."""
         self.stop()
@@ -231,39 +241,61 @@ class AudioCaptureStream:
 
         pa = pyaudio.PyAudio()
         channels = max(1, min(2, dev.channels))
-        sample_rate = max(8_000, dev.default_sample_rate)
-        frames_per_buffer = max(512, int(sample_rate * 0.04))  # 40ms callback cadence
         self._gate.reset()
 
-        def _callback(in_data: bytes, _frame_count: int, _time_info: Any, _status: int) -> Tuple[None, int]:
-            if in_data:
-                pcm16k = resample_pcm16_to_mono(
-                    in_data,
-                    src_rate=sample_rate,
-                    src_channels=channels,
-                    dst_rate=16_000,
-                )
-                if pcm16k:
-                    gated = self._gate.push(pcm16k)
-                    on_level(gated.normalized_level, gated.is_speaking)
-                    for chunk in gated.chunks_to_send:
-                        on_chunk(chunk)
-            return None, pyaudio.paContinue
+        # Try device's native sample rate first, then common Windows WASAPI fallback rates (B3/B4 fix)
+        candidate_rates: List[int] = []
+        for r in (max(8_000, dev.default_sample_rate), 48_000, 44_100, 16_000):
+            if r not in candidate_rates:
+                candidate_rates.append(r)
 
-        try:
-            stream = pa.open(
-                format=pyaudio.paInt16,
-                channels=channels,
-                rate=sample_rate,
-                input=True,
-                input_device_index=dev.index,
-                frames_per_buffer=frames_per_buffer,
-                stream_callback=_callback,
-            )
-            stream.start_stream()
-        except Exception as exc:
+        stream = None
+        sample_rate = candidate_rates[0]
+        last_exc: Optional[Exception] = None
+
+        for cand_rate in candidate_rates:
+            frames_per_buffer = max(512, int(cand_rate * 0.04))  # 40ms callback cadence
+
+            def _make_cb(active_rate: int):
+                def _callback(in_data: bytes, _frame_count: int, _time_info: Any, _status: int) -> Tuple[None, int]:
+                    if in_data:
+                        pcm16k = resample_pcm16_to_mono(
+                            in_data,
+                            src_rate=active_rate,
+                            src_channels=channels,
+                            dst_rate=16_000,
+                        )
+                        if pcm16k:
+                            if on_raw_pcm16k is not None:
+                                on_raw_pcm16k(pcm16k)
+                            gated = self._gate.push(pcm16k)
+                            on_level(gated.normalized_level, gated.is_speaking)
+                            for chunk in gated.chunks_to_send:
+                                on_chunk(chunk)
+                    return None, pyaudio.paContinue
+
+                return _callback
+
+            try:
+                stream = pa.open(
+                    format=pyaudio.paInt16,
+                    channels=channels,
+                    rate=cand_rate,
+                    input=True,
+                    input_device_index=dev.index,
+                    frames_per_buffer=frames_per_buffer,
+                    stream_callback=_make_cb(cand_rate),
+                )
+                stream.start_stream()
+                sample_rate = cand_rate
+                break
+            except Exception as exc:
+                last_exc = exc
+                stream = None
+
+        if stream is None:
             pa.terminate()
-            raise RuntimeError(f"无法打开音频设备「{dev.name}」：{exc}") from exc
+            raise RuntimeError(f"无法打开音频设备「{dev.name}」：{last_exc}") from last_exc
 
         with self._lock:
             self._pa = pa
@@ -300,10 +332,14 @@ class AudioCaptureStream:
 class PCMStreamPlayer:
     """Continuous callback-driven 24 kHz mono PCM output player with catch-up rate and hold support."""
 
-    def __init__(self, on_activity_changed: Optional[Callable[[bool], None]] = None) -> None:
+    def __init__(
+        self,
+        on_activity_changed: Optional[Callable[[bool], None]] = None,
+        prebuffer_seconds: float = 0.24,
+    ) -> None:
         self._ring = AudioSampleRingBuffer(
             capacity_samples=24_000 * 60,
-            prebuffer_samples=int(24_000 * 0.24),
+            prebuffer_samples=max(256, int(24_000 * prebuffer_seconds)),
             sample_rate=24_000,
         )
         self._lock = threading.Lock()
@@ -452,16 +488,28 @@ class PCMStreamPlayer:
             return int16_mono.tobytes(), pyaudio.paContinue
 
         try:
-            stream = pa.open(
-                format=pyaudio.paInt16,
-                channels=out_channels,
-                rate=out_rate,
-                output=True,
-                output_device_index=dev.index,
-                frames_per_buffer=frames_per_buffer,
-                stream_callback=_callback,
-            )
-            stream.start_stream()
+            opened = False
+            last_err: Optional[Exception] = None
+            for cand_rate in dict.fromkeys((out_rate, 48_000, 44_100, 24_000)):
+                try:
+                    out_rate = cand_rate
+                    frames_per_buffer = max(512, int(out_rate * 0.03))
+                    stream = pa.open(
+                        format=pyaudio.paInt16,
+                        channels=out_channels,
+                        rate=out_rate,
+                        output=True,
+                        output_device_index=dev.index,
+                        frames_per_buffer=frames_per_buffer,
+                        stream_callback=_callback,
+                    )
+                    stream.start_stream()
+                    opened = True
+                    break
+                except Exception as exc:
+                    last_err = exc
+            if not opened:
+                raise last_err or RuntimeError("无法打开输出音频流")
             with self._lock:
                 self._pa = pa
                 self._stream = stream
@@ -501,15 +549,19 @@ class PCMStreamPlayer:
 
 
 class VoiceSampleRecorder:
-    """Records a clean 24 kHz mono 16-bit canonical WAV from any Windows microphone."""
+    """Records raw native PCM and resamples continuously to a clean 24 kHz mono 16-bit canonical WAV.
+    Avoids chunk-boundary resampling discontinuities that can degrade speaker/consent verification.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._pa: Any = None
         self._stream: Any = None
         self._output_path: Optional[Path] = None
-        self._chunks: List[bytes] = []
-        self._total_samples = 0
+        self._raw_chunks: List[bytes] = []
+        self._native_rate = 48_000
+        self._native_channels = 1
+        self._total_native_frames = 0
 
     @property
     def is_recording(self) -> bool:
@@ -519,7 +571,7 @@ class VoiceSampleRecorder:
     @property
     def recorded_seconds(self) -> float:
         with self._lock:
-            return self._total_samples / 24_000.0
+            return self._total_native_frames / float(max(1, self._native_rate))
 
     def start(
         self,
@@ -546,17 +598,21 @@ class VoiceSampleRecorder:
 
         with self._lock:
             self._output_path = output_path
-            self._chunks = []
-            self._total_samples = 0
+            self._raw_chunks = []
+            self._native_rate = rate
+            self._native_channels = channels
+            self._total_native_frames = 0
 
         def _cb(in_data: bytes, _fc: int, _ti: Any, _st: int) -> Tuple[None, int]:
             if in_data:
-                pcm24k = resample_pcm16_to_mono(in_data, src_rate=rate, src_channels=channels, dst_rate=24_000)
-                if pcm24k:
+                frame_bytes = channels * 2
+                frames = len(in_data) // max(1, frame_bytes)
+                if frames > 0:
+                    trimmed = in_data[: frames * frame_bytes]
                     with self._lock:
-                        self._chunks.append(pcm24k)
-                        self._total_samples += len(pcm24k) // 2
-                    on_level(normalize_db_level(compute_decibels(pcm24k)))
+                        self._raw_chunks.append(trimmed)
+                        self._total_native_frames += frames
+                    on_level(normalize_db_level(compute_decibels(trimmed)))
             return None, pyaudio.paContinue
 
         try:
@@ -577,7 +633,7 @@ class VoiceSampleRecorder:
         with self._lock:
             self._pa = pa
             self._stream = stream
-        LiveSubLogger.log("VoiceSample", f"started mic='{dev.name}' fellBack={fell_back} rate={rate}")
+        LiveSubLogger.log("VoiceSample", f"started mic='{dev.name}' fellBack={fell_back} rate={rate} ch={channels}")
         return dev.name, fell_back
 
     def stop(self) -> float:
@@ -585,12 +641,14 @@ class VoiceSampleRecorder:
             stream = self._stream
             pa = self._pa
             out_path = self._output_path
-            chunks = list(self._chunks)
-            seconds = self._total_samples / 24_000.0
+            chunks = list(self._raw_chunks)
+            native_rate = self._native_rate
+            native_channels = self._native_channels
+            seconds = self._total_native_frames / float(max(1, native_rate))
             self._stream = None
             self._pa = None
-            self._chunks = []
-            self._total_samples = 0
+            self._raw_chunks = []
+            self._total_native_frames = 0
         if stream is not None:
             try:
                 stream.stop_stream()
@@ -603,8 +661,34 @@ class VoiceSampleRecorder:
             except Exception:
                 pass
         if out_path is not None and chunks:
+            from livesub.core.audio_dsp import prepare_wav_for_voice_upload
+
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            wav_bytes = encode_canonical_wav(b"".join(chunks), sample_rate=24_000)
-            out_path.write_bytes(wav_bytes)
-            LiveSubLogger.log("VoiceSample", f"saved {out_path.name} ({seconds:.2f}s, {len(wav_bytes)} bytes)")
+            # Pack native-rate mono PCM and run full continuous anti-alias resample + hum removal -> 24 kHz WAV
+            raw_pcm = b"".join(chunks)
+            raw_i16 = np.frombuffer(raw_pcm[: (len(raw_pcm) // 2) * 2], dtype=np.int16)
+            frames = raw_i16.size // max(1, native_channels)
+            if frames > 0:
+                if native_channels > 1:
+                    mono_native = (
+                        raw_i16[: frames * native_channels]
+                        .reshape(frames, native_channels)
+                        .astype(np.float32)
+                        .mean(axis=1)
+                    )
+                    mono_native_bytes = np.clip(mono_native, -32768.0, 32767.0).astype(np.int16).tobytes()
+                else:
+                    mono_native_bytes = raw_i16[:frames].tobytes()
+                raw_wav = encode_canonical_wav(mono_native_bytes, sample_rate=native_rate)
+                clean_wav = prepare_wav_for_voice_upload(raw_wav, trim_silence=False)
+                out_path.write_bytes(clean_wav)
+                LiveSubLogger.log(
+                    "VoiceSample",
+                    f"saved {out_path.name} ({seconds:.2f}s, native={native_rate}Hz/{native_channels}ch, {len(clean_wav)} bytes)",
+                )
         return seconds
+
+
+def detect_virtual_cable_outputs(outputs: List[AudioDeviceInfo]) -> List[AudioDeviceInfo]:
+    """Returns virtual audio output devices (e.g. VB-Cable Input, VoiceMeeter) suitable for routing TTS into meetings."""
+    return [d for d in outputs if d.is_virtual]

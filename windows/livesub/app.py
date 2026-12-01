@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from livesub.core.coordinator import MeetingTranslatorCoordinator
 from livesub.ui.floating_hud import FloatingHUDWindow
+from livesub.ui.onboarding_wizard import OnboardingWizard
 from livesub.ui.settings_dialog import SettingsDialog
 from livesub.ui.transcript_window import TranscriptWindow
 
@@ -44,13 +45,25 @@ def run_app() -> int:
 
     settings_dialog: SettingsDialog | None = None
     transcript_window: TranscriptWindow | None = None
+    onboarding_wizard: OnboardingWizard | None = None
+
+    def open_onboarding() -> None:
+        nonlocal onboarding_wizard
+        if onboarding_wizard is not None and onboarding_wizard.isVisible():
+            onboarding_wizard.raise_()
+            onboarding_wizard.activateWindow()
+            return
+        onboarding_wizard = OnboardingWizard(coordinator)
+        onboarding_wizard.exec()
+        if settings_dialog is not None and settings_dialog.isVisible():
+            settings_dialog.load_from_coordinator()
 
     def open_settings() -> None:
         nonlocal settings_dialog
         if settings_dialog is None:
-            settings_dialog = SettingsDialog(coordinator)
+            settings_dialog = SettingsDialog(coordinator, on_open_onboarding=open_onboarding)
         coordinator.refresh_hardware_catalogs()
-        settings_dialog.refresh_from_coordinator()
+        settings_dialog.load_from_coordinator()
         settings_dialog.show()
         settings_dialog.raise_()
         settings_dialog.activateWindow()
@@ -92,6 +105,10 @@ def run_app() -> int:
     act_settings.triggered.connect(open_settings)
     menu.addAction(act_settings)
 
+    act_onboarding = QAction("🧭 新手同传配置引导…", menu)
+    act_onboarding.triggered.connect(open_onboarding)
+    menu.addAction(act_onboarding)
+
     menu.addSeparator()
     act_quit = QAction("退出 LiveSub", menu)
 
@@ -122,4 +139,9 @@ def run_app() -> int:
 
     bridge.state_changed.connect(_refresh_all)
     app.aboutToQuit.connect(coordinator.shutdown)
+
+    # First-run onboarding wizard (only auto-opens when user has not completed it and has no API keys yet)
+    if not coordinator.config.onboarding_completed and not coordinator.config.has_any_provider_credentials():
+        QTimer.singleShot(250, open_onboarding)
+
     return app.exec()

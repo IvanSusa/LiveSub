@@ -1,4 +1,4 @@
-"""Pluggable real-time translation provider registry and built-in adapters."""
+"""Pluggable real-time translation provider registry, model catalog, and multi-provider voice clone services."""
 
 from livesub.providers.base import (
     ProviderEvent,
@@ -10,8 +10,20 @@ from livesub.providers.base import (
 )
 from livesub.providers.doubao_provider import DoubaoASTProvider
 from livesub.providers.gemini_provider import GeminiLiveProvider, GeminiVoiceService
+from livesub.providers.model_catalog import (
+    ModelOption,
+    build_preset_options,
+    derive_models_http_url,
+    fetch_available_models,
+    merge_fetched_models,
+)
 from livesub.providers.openai_provider import CustomRealtimeProvider, OpenAIRealtimeProvider
 from livesub.providers.qwen_provider import QwenLiveTranslateProvider
+from livesub.providers.voice_clone_services import (
+    ClonedVoiceInfo,
+    ElevenLabsVoiceCloneService,
+    QwenVoiceCloneService,
+)
 
 # Register all built-in providers cleanly
 ProviderRegistry.register(GeminiLiveProvider)
@@ -33,4 +45,12 @@ __all__ = [
     "OpenAIRealtimeProvider",
     "DoubaoASTProvider",
     "CustomRealtimeProvider",
+    "ModelOption",
+    "build_preset_options",
+    "derive_models_http_url",
+    "fetch_available_models",
+    "merge_fetched_models",
+    "ClonedVoiceInfo",
+    "QwenVoiceCloneService",
+    "ElevenLabsVoiceCloneService",
 ]

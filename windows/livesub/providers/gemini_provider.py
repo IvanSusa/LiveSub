@@ -11,7 +11,11 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
-from livesub.core.audio_dsp import prepare_wav_for_voice_upload, wav_duration_seconds
+from livesub.core.audio_dsp import (
+    inspect_wav_quality,
+    prepare_wav_for_voice_upload,
+    wav_duration_seconds,
+)
 from livesub.core.logger import LiveSubLogger
 from livesub.core.models import (
     LiveSubConfig,
@@ -361,6 +365,83 @@ class GeminiVoiceService:
         return cls.CONSENT_PHRASE_EN_US if lang_code.lower().startswith("en") else cls.CONSENT_PHRASE_ZH_CN
 
     @classmethod
+    def format_voice_error(cls, status_code: int, raw_msg: str) -> str:
+        low = (raw_msg or "").lower()
+        if status_code == 403 or "tier" in low or "permission" in low or "billing" in low:
+            return (
+                f"服务器拒绝（HTTP {status_code}）：{raw_msg}\n"
+                "提示：Gemini 声音复刻要求付费层级（Tier 1 及以上）的 API 项目；"
+                "若无海外付费账号，可点击上方切换为「阿里云千问声音复刻」（国内直连且无需授权声明）。"
+            )
+        if any(k in low for k in ("consent", "didn't match", "did not match", "phrase", "transcript", "statement")):
+            return (
+                f"授权声明核验未通过（HTTP {status_code}）：{raw_msg}\n"
+                "建议：① 先切到「English (en-US)」流利完整念一遍英文授权声明（通过率最高，生成后依然支持中英互译合成）；"
+                "② 安静环境、离麦 15–20cm、语速平稳无停顿重录；③ 或切换「阿里云千问声音复刻」（免授权语句）。"
+            )
+        if any(k in low for k in ("speaker", "mismatch", "different", "verification", "identity")):
+            return (
+                f"两段录音人声一致性核验未通过（HTTP {status_code}）：{raw_msg}\n"
+                "建议：确保①参考音频与②授权声明使用同一个麦克风、在同一安静环境下以相似音量录制。"
+            )
+        if any(k in low for k in ("duration", "too short", "too long", "seconds", "length")):
+            return (
+                f"音频时长不符合要求（HTTP {status_code}）：{raw_msg}\n"
+                "建议：参考音频严格保持在 12–28 秒、授权声明保持在 4–12 秒后重试。"
+            )
+        if any(k in low for k in ("watermark", "synthetic", "synthid", "c2pa")):
+            return (
+                f"检测到合成音频或回声水印（HTTP {status_code}）：{raw_msg}\n"
+                "建议：关闭扬声器外放，在安静环境用真实人声重新录制两段音频。"
+            )
+        if status_code == 400:
+            return (
+                f"请求参数或音频核验失败（HTTP 400）：{raw_msg}\n"
+                "排查建议：① 确认参考音频为 12–28 秒清晰真声，授权声明完整清晰（推荐 English en-US）；"
+                "② 两段音频须同一麦克风录制；③ 确认 API Key 所属项目已升级 Tier 1+；"
+                "④ 或直接切换「阿里云千问声音复刻」（免授权声明、国内直连）。"
+            )
+        return f"创建音色失败（HTTP {status_code}）：{raw_msg}"
+
+    @classmethod
+    def build_create_voice_body(
+        cls,
+        source_wav: bytes,
+        consent_wav: bytes,
+        display_name: str,
+        language_code: str = "",
+        include_language_code: bool = False,
+    ) -> Tuple[Dict[str, Any], float, float]:
+        """Prepares canonical 24kHz WAVs (clamping duration safely under Gemini's 30s limit)
+        and builds the official `POST /v1beta/voices` JSON payload.
+        """
+        # Clamp reference to <= 29.5s (Gemini strictly rejects >30.0s with HTTP 400!)
+        # and consent to <= 14.5s with clean silence trimming.
+        prep_source = prepare_wav_for_voice_upload(source_wav, trim_silence=False, max_duration_sec=29.5)
+        prep_consent = prepare_wav_for_voice_upload(consent_wav, trim_silence=True, max_duration_sec=14.5)
+        src_dur = wav_duration_seconds(prep_source) or 0.0
+        con_dur = wav_duration_seconds(prep_consent) or 0.0
+
+        voice_obj: Dict[str, Any] = {
+            "model": cls.TTS_MODEL,
+            "type": "replicated",
+            "display_name": (display_name or "My Voice").strip() or "My Voice",
+            "replicated": {
+                "source_audio": {
+                    "mime_type": "audio/wav",
+                    "data": base64.b64encode(prep_source).decode("ascii"),
+                },
+                "consent_audio": {
+                    "mime_type": "audio/wav",
+                    "data": base64.b64encode(prep_consent).decode("ascii"),
+                },
+            },
+        }
+        if include_language_code and language_code:
+            voice_obj["language_code"] = language_code
+        return {"store": True, "voice": voice_obj}, src_dur, con_dur
+
+    @classmethod
     async def create_replicated_voice(
         cls,
         api_key: str,
@@ -375,37 +456,62 @@ class GeminiVoiceService:
         if not key:
             raise ValueError("请先填写 Gemini API Key。")
 
-        prep_source = prepare_wav_for_voice_upload(source_wav, trim_silence=False)
-        prep_consent = prepare_wav_for_voice_upload(consent_wav, trim_silence=True)
+        # Pre-flight local audio diagnostics to catch bad clips BEFORE hitting API 400
+        src_diag = inspect_wav_quality(source_wav, min_duration_sec=10.0, max_duration_sec=30.0)
+        if not src_diag.valid_wav:
+            raise ValueError(f"参考音频无效：{src_diag.warning}")
+        if src_diag.rms_db < -50.0:
+            raise ValueError(f"参考音频{src_diag.warning}")
+        if src_diag.duration_sec < 10.0:
+            raise ValueError(f"参考音频仅 {src_diag.duration_sec:.1f} 秒，Gemini 要求 10–30 秒，请重新录制。")
 
-        voice_obj: Dict[str, Any] = {
-            "model": cls.TTS_MODEL,
-            "type": "replicated",
-            "display_name": display_name or "我的音色",
-            "replicated": {
-                "source_audio": {
-                    "mime_type": "audio/wav",
-                    "data": base64.b64encode(prep_source).decode("ascii"),
-                },
-                "consent_audio": {
-                    "mime_type": "audio/wav",
-                    "data": base64.b64encode(prep_consent).decode("ascii"),
-                },
-            },
-        }
-        if language_code:
-            voice_obj["language_code"] = language_code
+        con_diag = inspect_wav_quality(consent_wav, min_duration_sec=2.5, max_duration_sec=15.0)
+        if not con_diag.valid_wav:
+            raise ValueError(f"授权声明无效：{con_diag.warning}")
+        if con_diag.rms_db < -50.0:
+            raise ValueError(f"授权声明{con_diag.warning}")
+        if con_diag.duration_sec < 2.5:
+            raise ValueError(f"授权声明仅 {con_diag.duration_sec:.1f} 秒，请完整清晰念出整句授权声明。")
 
+        # Match official Gemini REST specification: omit optional `language_code` on primary attempt
+        # (prevents 400 when consent language tag conflicts with spoken audio or schema validation),
+        # and automatically fallback to ASCII display_name / explicit language_code if needed.
+        user_name = (display_name or "我的音色").strip() or "我的音色"
+        body, src_dur, con_dur = cls.build_create_voice_body(
+            source_wav=source_wav,
+            consent_wav=consent_wav,
+            display_name=user_name,
+            language_code=language_code,
+            include_language_code=False,
+        )
+        LiveSubLogger.log(
+            "MyVoice",
+            f"POST /voices src={src_dur:.2f}s (rms={src_diag.rms_db:.1f}dB) "
+            f"con={con_dur:.2f}s (rms={con_diag.rms_db:.1f}dB) lang_hint={language_code}",
+        )
+
+        headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
         async with httpx.AsyncClient(timeout=90.0) as client:
-            resp = await client.post(
-                f"{cls.BASE_URL}/voices",
-                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                json={"store": True, "voice": voice_obj},
-            )
+            resp = await client.post(f"{cls.BASE_URL}/voices", headers=headers, json=body)
+
+            # Defensive retries for known 400 edge cases:
+            if resp.status_code == 400:
+                err_low = resp.text.lower()
+                # Retry 1: if API asks for language_code explicitly
+                if "language" in err_low and language_code:
+                    LiveSubLogger.log("MyVoice", f"HTTP 400 mentioned language; retrying with language_code={language_code}")
+                    body["voice"]["language_code"] = language_code
+                    resp = await client.post(f"{cls.BASE_URL}/voices", headers=headers, json=body)
+                # Retry 2: if non-ASCII display_name is rejected
+                elif "display_name" in err_low and not user_name.isascii():
+                    LiveSubLogger.log("MyVoice", "HTTP 400 mentioned display_name; retrying with ASCII display_name")
+                    body["voice"]["display_name"] = "LiveSub Replicated Voice"
+                    resp = await client.post(f"{cls.BASE_URL}/voices", headers=headers, json=body)
+
             if not (200 <= resp.status_code < 300):
                 raw_msg = cls._extract_error(resp)
                 LiveSubLogger.log("MyVoice", f"POST /voices HTTP {resp.status_code}: {raw_msg}")
-                raise RuntimeError(f"创建音色失败（{resp.status_code}）：{raw_msg}")
+                raise RuntimeError(cls.format_voice_error(resp.status_code, raw_msg))
             data = resp.json()
 
         for obj in (
@@ -417,14 +523,40 @@ class GeminiVoiceService:
             if isinstance(obj, dict):
                 vid = obj.get("id")
                 if isinstance(vid, str) and vid:
-                    return ReplicatedVoice(id=vid, display_name=obj.get("display_name") or display_name)
+                    return ReplicatedVoice(id=vid, display_name=user_name)
                 name = obj.get("name")
                 if isinstance(name, str) and "voice" in name:
                     return ReplicatedVoice(
                         id=name.split("/")[-1],
-                        display_name=obj.get("display_name") or display_name,
+                        display_name=user_name,
                     )
         raise RuntimeError(f"无法解析服务器返回：{list(data.keys())}")
+
+    @classmethod
+    async def list_replicated_voices(cls, api_key: str) -> List[ReplicatedVoice]:
+        import httpx
+
+        key = api_key.strip()
+        if not key:
+            raise ValueError("请先填写 Gemini API Key。")
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                f"{cls.BASE_URL}/voices",
+                params={"type": "replicated"},
+                headers={"x-goog-api-key": key},
+            )
+            if not (200 <= resp.status_code < 300):
+                raise RuntimeError(f"读取 Gemini 云端音色失败（HTTP {resp.status_code}）：{cls._extract_error(resp)}")
+            data = resp.json()
+        out: List[ReplicatedVoice] = []
+        for item in data.get("voices") or []:
+            if isinstance(item, dict):
+                vid = str(item.get("id") or "")
+                if not vid and isinstance(item.get("name"), str):
+                    vid = item["name"].split("/")[-1]
+                if vid:
+                    out.append(ReplicatedVoice(id=vid, display_name=str(item.get("display_name") or vid)))
+        return out
 
     @classmethod
     async def delete_voice(cls, api_key: str, voice_id: str) -> None:
