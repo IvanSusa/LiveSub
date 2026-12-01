@@ -12,12 +12,14 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from PySide6.QtCore import QPoint, QRect, QRectF, Qt
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -34,6 +36,86 @@ from livesub.core.models import (
     SubtitleSegment,
     TrackConnectionState,
 )
+
+
+class _WrapFlowLayout(QLayout):
+    """Pure PySide6 wrapping flow layout mirroring macOS `WrapFlowLayout`:
+    keeps all HUD toolbar controls cleanly spaced on 1 row when wide, and wraps cleanly
+    without ever overlapping or clipping when narrowed.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None, h_spacing: int = 5, v_spacing: int = 6) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_spacing = h_spacing
+        self._v_spacing = v_spacing
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Optional[QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> Optional[QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            w = item.widget()
+            if w is not None and not w.isVisibleTo(self.parentWidget()):
+                continue
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = eff.x()
+        y = eff.y()
+        row_height = 0
+
+        for item in self._items:
+            w = item.widget()
+            if w is not None and not w.isVisibleTo(self.parentWidget()):
+                continue
+            sz = item.sizeHint()
+            next_x = x + sz.width() + self._h_spacing
+            if next_x - self._h_spacing > eff.right() + 1 and row_height > 0:
+                x = eff.x()
+                y += row_height + self._v_spacing
+                next_x = x + sz.width() + self._h_spacing
+                row_height = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), sz))
+            x = next_x
+            row_height = max(row_height, sz.height())
+
+        return (y + row_height - rect.y()) + m.bottom()
 
 
 class _TrackPillButton(QPushButton):
@@ -107,7 +189,7 @@ class _StartStopButton(QPushButton):
         super().__init__("开始同传", parent)
         self._running = False
         self._dot_color = QColor(255, 255, 255, 195)
-        self.setFixedSize(102, 26)
+        self.setFixedSize(96, 26)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setObjectName("startStopBtn")
 
@@ -158,7 +240,7 @@ class _TTSPillButton(QPushButton):
         super().__init__("TTS", parent)
         self._speaking = False
         self.setCheckable(True)
-        self.setFixedSize(56, 26)
+        self.setFixedSize(52, 26)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setObjectName("ttsPillBtn")
 
@@ -279,15 +361,14 @@ class FloatingHUDWindow(QWidget):
         card_layout.setContentsMargins(0, 0, 0, 0)
         card_layout.setSpacing(0)
 
-        # --- Top control bar (fixed height so header strip background aligns cleanly) ---
+        # --- Top control bar (auto-wrapping flow layout -> zero overlap at any width!) ---
         self._header_widget = QWidget(self._card)
         self._header_widget.setObjectName("hudHeader")
-        self._header_widget.setFixedHeight(44)
+        self._header_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self._header_widget.setMouseTracking(True)
 
-        bar = QHBoxLayout(self._header_widget)
-        bar.setContentsMargins(12, 8, 12, 8)
-        bar.setSpacing(6)
+        bar = _WrapFlowLayout(self._header_widget, h_spacing=5, v_spacing=6)
+        bar.setContentsMargins(10, 8, 10, 8)
 
         self.start_btn = _StartStopButton()
         self.start_btn.clicked.connect(self.coordinator.toggle_session)
@@ -295,8 +376,7 @@ class FloatingHUDWindow(QWidget):
 
         # Quick provider switcher right on the HUD
         self.provider_combo = QComboBox()
-        self.provider_combo.setFixedHeight(26)
-        self.provider_combo.setMinimumWidth(86)
+        self.provider_combo.setFixedSize(82, 26)
         self.provider_combo.setToolTip("切换实时同传模型引擎（可在设置中配置各平台 API Key 与模型）")
         for pid in ProviderID:
             self.provider_combo.addItem(pid.short_label, pid.value)
@@ -304,45 +384,41 @@ class FloatingHUDWindow(QWidget):
         bar.addWidget(self.provider_combo)
 
         # Remote track pill (fixed width, painted dot -> zero layout jitter!)
-        self.remote_toggle = _TrackPillButton("对方", "#38BDF8", fixed_width=62)
+        self.remote_toggle = _TrackPillButton("对方", "#38BDF8", fixed_width=58)
         self.remote_toggle.setToolTip("开关「对方声音」捕获（Windows WASAPI 系统回采）")
         self.remote_toggle.clicked.connect(self._on_remote_toggled)
         bar.addWidget(self.remote_toggle)
 
         self.remote_lang_combo = QComboBox()
-        self.remote_lang_combo.setFixedHeight(26)
-        self.remote_lang_combo.setFixedWidth(74)
+        self.remote_lang_combo.setFixedSize(68, 26)
         for lang in SUPPORTED_LANGUAGES:
             self.remote_lang_combo.addItem(f"→{lang.short_label}", lang.code)
         self.remote_lang_combo.currentIndexChanged.connect(self._on_remote_lang_changed)
         bar.addWidget(self.remote_lang_combo)
 
         swap_btn = QPushButton("⇄")
-        swap_btn.setFixedSize(26, 26)
+        swap_btn.setFixedSize(24, 26)
         swap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         swap_btn.setToolTip("互换对方与我的目标语言")
         swap_btn.clicked.connect(self.coordinator.swap_languages)
         bar.addWidget(swap_btn)
 
         # Local track pill (fixed width, painted dot -> zero layout jitter!)
-        self.local_toggle = _TrackPillButton("我", "#5EEAD4", fixed_width=48)
+        self.local_toggle = _TrackPillButton("我", "#5EEAD4", fixed_width=46)
         self.local_toggle.setToolTip("开关「我的麦克风」捕获与实时译文 TTS")
         self.local_toggle.clicked.connect(self._on_local_toggled)
         bar.addWidget(self.local_toggle)
 
         self.local_lang_combo = QComboBox()
-        self.local_lang_combo.setFixedHeight(26)
-        self.local_lang_combo.setFixedWidth(74)
+        self.local_lang_combo.setFixedSize(64, 26)
         for lang in SUPPORTED_LANGUAGES:
             self.local_lang_combo.addItem(f"→{lang.short_label}", lang.code)
         self.local_lang_combo.currentIndexChanged.connect(self._on_local_lang_changed)
         bar.addWidget(self.local_lang_combo)
 
-        bar.addStretch(1)
-
         # Quick action buttons (all fixed size so the control strip never shifts!)
         self.clear_btn = QPushButton("清屏")
-        self.clear_btn.setFixedSize(44, 26)
+        self.clear_btn.setFixedSize(40, 26)
         self.clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clear_btn.setToolTip("清空当前悬浮窗显示（完整会议记录仍保留）")
         self.clear_btn.clicked.connect(self.coordinator.clear_hud_screen)
@@ -350,7 +426,7 @@ class FloatingHUDWindow(QWidget):
 
         self.simul_btn = QPushButton("🎧同传")
         self.simul_btn.setCheckable(True)
-        self.simul_btn.setFixedSize(62, 26)
+        self.simul_btn.setFixedSize(58, 26)
         self.simul_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.simul_btn.setToolTip("持续同传模式（戴耳机推荐：不停说、实时连续翻译播报）")
         self.simul_btn.clicked.connect(lambda checked: self.coordinator.set_continuous_interpretation(checked))
@@ -363,7 +439,7 @@ class FloatingHUDWindow(QWidget):
 
         self.meeting_btn = QPushButton("入麦")
         self.meeting_btn.setCheckable(True)
-        self.meeting_btn.setFixedSize(44, 26)
+        self.meeting_btn.setFixedSize(40, 26)
         self.meeting_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.meeting_btn.setToolTip("虚拟麦入麦：将你的实时外语语音经 VB-Cable 直接送入腾讯会议 / Zoom / Teams")
         self.meeting_btn.clicked.connect(self._on_meeting_mode_toggled)
@@ -371,7 +447,7 @@ class FloatingHUDWindow(QWidget):
 
         self.passthrough_btn = QPushButton("原声")
         self.passthrough_btn.setCheckable(True)
-        self.passthrough_btn.setFixedSize(44, 26)
+        self.passthrough_btn.setFixedSize(40, 26)
         self.passthrough_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.passthrough_btn.setToolTip("原声直通（<50ms）：临时直接把你的中文原声送入会议虚拟麦，无需在会议软件里切麦克风")
         self.passthrough_btn.setVisible(False)
@@ -380,7 +456,7 @@ class FloatingHUDWindow(QWidget):
 
         self.remote_audio_btn = QPushButton("🔇")
         self.remote_audio_btn.setCheckable(True)
-        self.remote_audio_btn.setFixedSize(28, 26)
+        self.remote_audio_btn.setFixedSize(26, 26)
         self.remote_audio_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.remote_audio_btn.setToolTip("对方仅字幕模式（点击可开启对方同传语音播报）")
         self.remote_audio_btn.clicked.connect(self._on_remote_audio_toggled)
@@ -388,7 +464,7 @@ class FloatingHUDWindow(QWidget):
 
         self.pin_btn = QPushButton("📌")
         self.pin_btn.setCheckable(True)
-        self.pin_btn.setFixedSize(28, 26)
+        self.pin_btn.setFixedSize(26, 26)
         self.pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.pin_btn.setToolTip("置顶固定在所有窗口最前 / 取消恢复正常叠放")
         self.pin_btn.clicked.connect(self._on_pin_toggled)
@@ -396,28 +472,28 @@ class FloatingHUDWindow(QWidget):
 
         self.lock_btn = QPushButton("🔓")
         self.lock_btn.setCheckable(True)
-        self.lock_btn.setFixedSize(28, 26)
+        self.lock_btn.setFixedSize(26, 26)
         self.lock_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lock_btn.setToolTip("锁定/解锁悬浮窗位置")
         self.lock_btn.clicked.connect(self._on_lock_toggled)
         bar.addWidget(self.lock_btn)
 
         hist_btn = QPushButton("记录")
-        hist_btn.setFixedSize(44, 26)
+        hist_btn.setFixedSize(40, 26)
         hist_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         hist_btn.setToolTip("查看完整双语会议记录与导出（Markdown / TXT / SRT）")
         hist_btn.clicked.connect(self._on_open_transcript)
         bar.addWidget(hist_btn)
 
         settings_btn = QPushButton("⚙")
-        settings_btn.setFixedSize(28, 26)
+        settings_btn.setFixedSize(26, 26)
         settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         settings_btn.setToolTip("设置（模型引擎、API Key、WASAPI 设备、TTS 与我的音色）")
         settings_btn.clicked.connect(self._on_open_settings)
         bar.addWidget(settings_btn)
 
         hide_btn = QPushButton("✕")
-        hide_btn.setFixedSize(26, 26)
+        hide_btn.setFixedSize(24, 26)
         hide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         hide_btn.setToolTip("隐藏悬浮条（可从右下角系统托盘重新打开）")
         hide_btn.clicked.connect(self.hide)

@@ -126,7 +126,24 @@ class FloatingHUDRenderingTest(unittest.TestCase):
                 f"Expected visible white subtitle text on dark backdrop, found only {bright_text_pixels} bright pixels",
             )
 
-            # 5. Verify zero horizontal jitter when speaking indicators toggle
+            # 5. Verify ZERO overlap between adjacent visible top-bar controls
+            hdr_layout = hud._header_widget.layout()
+            visible_rects = []
+            for i in range(hdr_layout.count()):
+                w_item = hdr_layout.itemAt(i).widget()
+                if w_item is not None and w_item.isVisible():
+                    visible_rects.append((w_item.objectName() or w_item.text() if hasattr(w_item, "text") else f"item{i}", w_item.geometry()))
+            for idx in range(len(visible_rects) - 1):
+                name_a, ra = visible_rects[idx]
+                name_b, rb = visible_rects[idx + 1]
+                if ra.y() == rb.y():
+                    self.assertLess(
+                        ra.right(),
+                        rb.left(),
+                        f"Top-bar controls overlap: {name_a} {ra} overlaps {name_b} {rb}",
+                    )
+
+            # 6. Verify zero horizontal jitter when speaking indicators toggle
             geom_before = (
                 hud.start_btn.geometry(),
                 hud.remote_toggle.geometry(),
